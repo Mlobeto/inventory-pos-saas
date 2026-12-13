@@ -10,6 +10,7 @@ import {
   Layers,
   ArrowLeftRight,
   Users,
+  BadgePercent,
   X,
 } from 'lucide-react';
 import { cn } from '../../utils/cn';
@@ -40,6 +41,7 @@ const navGroups: NavGroup[] = [
       { to: ROUTES.CASH_SHIFTS,  label: 'Turnos de Caja', icon: DollarSign,      permission: 'cash-shifts:read' },
       { to: ROUTES.SALES,        label: 'Ventas',          icon: ShoppingCart,    permission: 'sales:read' },
       { to: ROUTES.SALE_RETURNS, label: 'Devoluciones',    icon: ArrowLeftRight,  permission: 'sale-returns:write' },
+      { to: ROUTES.PROMOTIONS,   label: 'Promociones',     icon: BadgePercent,    permission: 'tenant:settings' },
     ],
   },
   {

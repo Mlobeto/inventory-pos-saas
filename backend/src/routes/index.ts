@@ -7,6 +7,7 @@ import { supplierRouter } from '../modules/suppliers/supplier.routes';
 import { productRouter } from '../modules/products/product.routes';
 import { productCodeRouter } from '../modules/product-codes/product-code.routes';
 import { paymentMethodRouter } from '../modules/payment-methods/payment-method.routes';
+import { promotionRouter } from '../modules/promotions/promotion.routes';
 import { productPriceRouter } from '../modules/product-prices/product-price.routes';
 import { purchaseRouter } from '../modules/purchases/purchase.routes';
 import { goodsReceiptRouter } from '../modules/goods-receipts/goods-receipt.routes';
@@ -35,6 +36,7 @@ export function registerRoutes(app: Application): void {
   app.use(`${API_PREFIX}/users`, userRouter);
   app.use(`${API_PREFIX}/roles`, roleRouter);
   app.use(`${API_PREFIX}/payment-methods`, paymentMethodRouter);
+  app.use(`${API_PREFIX}/promotions`, promotionRouter);
 
   // Maestros
   app.use(`${API_PREFIX}/suppliers`, supplierRouter);

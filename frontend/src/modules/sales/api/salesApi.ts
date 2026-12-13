@@ -11,6 +11,7 @@ export interface AfipInvoiceSummary {
   pointOfSale: number;
   cae: string | null;
   caeExpiry: string | null;
+  errorMessage?: string | null;
 }
 
 export interface AfipInvoiceFull extends AfipInvoiceSummary {
@@ -62,9 +63,13 @@ export interface CreateSaleDto {
   items: SaleItemInput[];
   payments: SalePaymentInput[];
   notes?: string;
+  /** Solo el descuento manual: el de la promo lo calcula el backend */
   discountAmount?: number;
   customerId?: string;
   exchangeReturnId?: string;
+  promotionId?: string;
+  /** Lista de precios con la que se armó la venta */
+  basePriceListId?: string;
 }
 
 export interface SaleDetailItem {
@@ -77,6 +82,8 @@ export interface SaleDetailItem {
   discountAmount: string;
   subtotal: string;
   appliedPriceListCode: string;
+  /** Precio de lista antes de la promo; null cuando no hubo promo */
+  listUnitPrice?: string | null;
 }
 
 export interface SalePayment {
@@ -98,6 +105,11 @@ export interface Sale {
   createdAt: string;
   cancelledAt?: string;
   cancelReason?: string;
+  promotionId?: string | null;
+  promotionName?: string | null;
+  /** Ahorro total del cliente por la promo */
+  promotionDiscount?: string | null;
+  promotion?: { id: string; name: string; type: string } | null;
   seller: { firstName: string; lastName: string };
   customer?: { id: string; name: string; type: string } | null;
   payments: SalePayment[];

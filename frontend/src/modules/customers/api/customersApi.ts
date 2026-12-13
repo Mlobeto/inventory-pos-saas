@@ -15,6 +15,8 @@ export interface Customer {
   type: CustomerType;
   name: string;
   taxId?: string;
+  /** Código ARCA CondicionIVAReceptorId (RG 5616/2024) */
+  ivaCondition?: number | null;
   email?: string;
   phone?: string;
   address?: string;
@@ -33,6 +35,7 @@ export interface CreateCustomerDto {
   type: CustomerType;
   name: string;
   taxId?: string;
+  ivaCondition?: number | null;
   email?: string;
   phone?: string;
   address?: string;

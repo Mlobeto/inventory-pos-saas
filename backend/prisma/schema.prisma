@@ -111,6 +111,13 @@ enum AfipInvoiceStatus {
   ERROR      // error de comunicación
 }
 
+enum PromotionType {
+  PRICE_LIST   // cobra con el precio de otra lista (ej. transferencia al precio de efectivo)
+  PERCENT_OFF  // descuento porcentual sobre el precio de lista
+  BUY_X_PAY_Y  // lleva X, paga Y
+  AMOUNT_OFF   // monto fijo de descuento sobre el total
+}
+
 // =============================================================================
 // TENANT — entidad raíz del modelo multi-tenant
 // =============================================================================
@@ -146,6 +153,7 @@ model Tenant {
   customerReceivables CustomerReceivable[]
   customerPayments    CustomerPayment[]
   afipInvoices        AfipInvoice[]
+  promotions          Promotion[]
 }
 
 // =============================================================================
@@ -358,6 +366,7 @@ model PaymentMethod {
   productPrices    ProductPrice[]
   salePayments     SalePayment[]
   customerPayments CustomerPayment[]
+  targetOfPromotions Promotion[]     @relation("PromotionTargetPriceList")
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -382,6 +391,47 @@ model ProductPrice {
 
   @@unique([productId, paymentMethodId])
   @@index([tenantId, productId])
+}
+
+// =============================================================================
+// PROMOTION — promociones que el admin configura y la caja aplica
+// =============================================================================
+
+model Promotion {
+  id          String        @id @default(cuid())
+  tenantId    String
+  name        String
+  description String?
+  type        PromotionType
+  isActive    Boolean       @default(true)
+  autoApply   Boolean       @default(false) // la caja la sugiere sola cuando es elegible
+
+  // efecto — se usa el campo que corresponde al type
+  targetPriceListId String?  // PRICE_LIST: lista cuyo precio se cobra
+  percent           Decimal? @db.Decimal(5, 2)  // PERCENT_OFF
+  amount            Decimal? @db.Decimal(12, 2) // AMOUNT_OFF
+  buyQuantity       Int?     // BUY_X_PAY_Y: X
+  payQuantity       Int?     // BUY_X_PAY_Y: Y
+
+  // condiciones — array vacío significa "sin restricción"
+  paymentMethodIds  String[] @default([]) // medios de cobro habilitados
+  priceListIds      String[] @default([]) // listas base desde las que se puede aplicar
+  productIds        String[] @default([]) // productos alcanzados
+  daysOfWeek        Int[]    @default([]) // 0 = domingo (hora de Argentina)
+  startsAt          DateTime?
+  endsAt            DateTime?
+  minPurchaseAmount Decimal? @db.Decimal(12, 2)
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime? // soft delete
+
+  tenant          Tenant         @relation(fields: [tenantId], references: [id])
+  targetPriceList PaymentMethod? @relation("PromotionTargetPriceList", fields: [targetPriceListId], references: [id], onDelete: SetNull)
+  sales           Sale[]
+
+  @@index([tenantId])
+  @@index([tenantId, isActive])
 }
 
 // =============================================================================
@@ -559,13 +609,19 @@ model Sale {
   cancelledAt    DateTime?
   cancelReason   String?
 
+  // promoción aplicada — promotionName y promotionDiscount son snapshot
+  promotionId       String?
+  promotionName     String?
+  promotionDiscount Decimal @db.Decimal(12, 2) @default(0) // ahorro total del cliente
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  tenant    Tenant    @relation(fields: [tenantId], references: [id])
-  cashShift CashShift @relation(fields: [cashShiftId], references: [id])
-  seller    User      @relation(fields: [sellerId], references: [id])
-  customer  Customer? @relation(fields: [customerId], references: [id])
+  tenant    Tenant     @relation(fields: [tenantId], references: [id])
+  cashShift CashShift  @relation(fields: [cashShiftId], references: [id])
+  seller    User       @relation(fields: [sellerId], references: [id])
+  customer  Customer?  @relation(fields: [customerId], references: [id])
+  promotion Promotion? @relation(fields: [promotionId], references: [id], onDelete: SetNull)
 
   details  SaleDetail[]
   payments SalePayment[]
@@ -581,6 +637,7 @@ model Sale {
   @@index([tenantId, createdAt])
   @@index([tenantId, sellerId])
   @@index([tenantId, customerId])
+  @@index([tenantId, promotionId])
 }
 
 model SaleDetail {
@@ -594,6 +651,7 @@ model SaleDetail {
   subtotal            Decimal @db.Decimal(12, 2)
   appliedPriceListCode String  // código de la lista de precios aplicada (snapshot)
   customName          String? // nombre libre para ítems ocasionales (sin producto de catálogo)
+  listUnitPrice       Decimal? @db.Decimal(12, 2) // precio de lista antes de la promo; null = sin promo
 
   sale    Sale    @relation(fields: [saleId], references: [id], onDelete: Cascade)
   product Product @relation(fields: [productId], references: [id])
@@ -804,6 +862,7 @@ model Customer {
   type          CustomerType
   name          String
   taxId         String?      // CUIT / DNI (obligatorio para FACTURABLE)
+  ivaCondition  Int?         // código ARCA de condición frente al IVA del receptor (RG 5616/2024)
   email         String?
   phone         String?
   address       String?

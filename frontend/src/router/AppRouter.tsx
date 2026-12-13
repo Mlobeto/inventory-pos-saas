@@ -25,6 +25,7 @@ const CustomerStatementPage = lazy(() => import('../modules/customers/pages/Cust
 const AfipSettingsPage = lazy(() => import('../modules/settings/pages/AfipSettingsPage'));
 const SettingsPage = lazy(() => import('../modules/settings/pages/SettingsPage'));
 const SaleReturnsPage = lazy(() => import('../modules/sale-returns/pages/SaleReturnsPage'));
+const PromotionsPage = lazy(() => import('../modules/promotions/pages/PromotionsPage'));
 const UsersPage = lazy(() => import('../modules/users/pages/UsersPage'));
 const InventoryPage = lazy(() => import('../modules/inventory/pages/InventoryPage'));
 
@@ -55,6 +56,7 @@ export default function AppRouter() {
           <Route path={ROUTES.SALES} element={<SalesListPage />} />
           <Route path={ROUTES.SALE_INVOICE} element={<InvoicePrintPage />} />
           <Route path={ROUTES.SALE_RETURNS} element={<SaleReturnsPage />} />
+          <Route path={ROUTES.PROMOTIONS} element={<PromotionsPage />} />
           <Route path={ROUTES.PURCHASES} element={<PurchasesListPage />} />
           <Route path={ROUTES.PURCHASES_NEW} element={<PurchaseNewPage />} />
           <Route path={ROUTES.PURCHASES_DETAIL} element={<PurchaseDetailPage />} />

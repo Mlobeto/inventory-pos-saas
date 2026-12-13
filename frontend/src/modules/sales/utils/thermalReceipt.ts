@@ -47,6 +47,12 @@ export function printThermalReceipt({ sale, cashierName, discountAmount = 0 }: R
 
   const subtotal = parseFloat(sale.subtotal);
   const total = parseFloat(sale.totalAmount);
+  // El subtotal ya viene con los precios de la promo, así que la línea es informativa
+  const promoSavings = parseFloat(sale.promotionDiscount ?? '0') || 0;
+  const promoLine =
+    sale.promotionName && promoSavings > 0
+      ? `<tr><td class="td-name">Promo: ${sale.promotionName}</td><td class="td-price">-${fmtAR(promoSavings)}</td></tr>`
+      : '';
 
   const html = `<!DOCTYPE html>
 <html lang="es">
@@ -109,7 +115,8 @@ export function printThermalReceipt({ sale, cashierName, discountAmount = 0 }: R
   <div class="sep-dash"></div>
 
   <table>
-    ${discountAmount > 0 ? `<tr><td class="td-name">Subtotal</td><td class="td-price">${fmtAR(subtotal)}</td></tr>` : ''}
+    ${discountAmount > 0 || promoLine ? `<tr><td class="td-name">Subtotal</td><td class="td-price">${fmtAR(subtotal)}</td></tr>` : ''}
+    ${promoLine}
     ${discountAmount > 0 ? `<tr><td class="td-name">Descuento</td><td class="td-price">-${fmtAR(discountAmount)}</td></tr>` : ''}
     <tr class="grand-total">
       <td class="td-name">TOTAL</td>

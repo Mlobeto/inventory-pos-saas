@@ -6,6 +6,7 @@ export const ROUTES = {
   SALES_NEW: '/ventas/nueva',
   SALE_INVOICE: '/ventas/:id/comprobante',
   SALE_RETURNS: '/devoluciones',
+  PROMOTIONS: '/promociones',
   PURCHASES: '/compras',
   PURCHASES_NEW: '/compras/nueva',
   PURCHASES_DETAIL: '/compras/:id',

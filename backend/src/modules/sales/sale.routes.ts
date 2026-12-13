@@ -17,6 +17,7 @@ import {
 import { Decimal } from '@prisma/client/runtime/library';
 import { formatSaleNumber, SEQUENCE_ENTITIES } from '../../shared/constants';
 import { recalculateClosedShift } from '../cash-shifts/cash-shift.service';
+import { resolveSalePromotion } from '../promotions/promotion.service';
 
 export const saleRouter = Router();
 
@@ -61,7 +62,8 @@ saleRouter.get('/', requirePermission('sales:read'), asyncHandler(async (req, re
 
   if (pendingInvoice === 'true') {
     where.status = SaleStatus.COMPLETED;
-    where.afipInvoice = { is: null };
+    // Sin factura o con ERROR (reintentables, p.ej. falta CondicionIVAReceptorId)
+    where.OR = [{ afipInvoice: { is: null } }, { afipInvoice: { status: 'ERROR' } }];
   }
 
   if (saleNumber) {
@@ -80,7 +82,15 @@ saleRouter.get('/', requirePermission('sales:read'), asyncHandler(async (req, re
         payments: { include: { paymentMethod: { select: { code: true, name: true } } } },
         _count: { select: { details: true } },
         afipInvoice: {
-          select: { id: true, status: true, invoiceNumber: true, pointOfSale: true, cae: true, caeExpiry: true },
+          select: {
+            id: true,
+            status: true,
+            invoiceNumber: true,
+            pointOfSale: true,
+            cae: true,
+            caeExpiry: true,
+            errorMessage: true,
+          },
         },
       },
     }),
@@ -101,6 +111,7 @@ saleRouter.get('/:id', requirePermission('sales:read'), asyncHandler(async (req,
       payments: {
         include: { paymentMethod: { select: { id: true, code: true, name: true } } },
       },
+      promotion: { select: { id: true, name: true, type: true } },
       returns: {
         select: {
           id: true,
@@ -111,7 +122,15 @@ saleRouter.get('/:id', requirePermission('sales:read'), asyncHandler(async (req,
         },
       },
       afipInvoice: {
-        select: { id: true, status: true, invoiceNumber: true, pointOfSale: true, cae: true, caeExpiry: true },
+        select: {
+          id: true,
+          status: true,
+          invoiceNumber: true,
+          pointOfSale: true,
+          cae: true,
+          caeExpiry: true,
+          errorMessage: true,
+        },
       },
     },
   });
@@ -130,7 +149,16 @@ saleRouter.get('/:id', requirePermission('sales:read'), asyncHandler(async (req,
  * Todo en una sola transacción atómica.
  */
 saleRouter.post('/', requirePermission('sales:create'), asyncHandler(async (req, res) => {
-  const { items, payments, notes, discountAmount: saleDiscount, customerId, exchangeReturnId } = req.body as {
+  const {
+    items,
+    payments,
+    notes,
+    discountAmount: saleDiscount,
+    customerId,
+    exchangeReturnId,
+    promotionId,
+    basePriceListId,
+  } = req.body as {
     items: Array<{
       productId: string;
       quantity: number;
@@ -149,6 +177,8 @@ saleRouter.post('/', requirePermission('sales:create'), asyncHandler(async (req,
     discountAmount?: number;
     customerId?: string;
     exchangeReturnId?: string;
+    promotionId?: string;
+    basePriceListId?: string;
   };
 
   const userId = req.user!.sub;
@@ -167,13 +197,53 @@ saleRouter.post('/', requirePermission('sales:create'), asyncHandler(async (req,
     });
     const saleNumber = formatSaleNumber(seq.lastValue);
 
-    // Calcular totales
-    const subtotal = items.reduce(
-      (acc, i) => acc + i.quantity * i.unitPrice - (i.discountAmount ?? 0),
-      0,
+    // Subtotal según lo que mandó la caja
+    const clientSubtotal = round2(
+      items.reduce((acc, i) => acc + i.quantity * i.unitPrice - (i.discountAmount ?? 0), 0),
     );
-    const discountAmount = saleDiscount ?? 0;
-    const totalAmount = subtotal - discountAmount;
+
+    // Con promoción los precios se recalculan acá; sin promoción, se respeta lo enviado.
+    // La caja manda los ítems ya con el precio de la promo y en discountAmount solo el
+    // descuento manual: el descuento por monto fijo lo calcula el servidor. Si el subtotal
+    // recalculado no coincide, la venta se rechaza para que la caja vuelva a cargarla.
+    const promotion = promotionId
+      ? await resolveSalePromotion(tx, {
+          tenantId: req.tenantId,
+          promotionId,
+          basePriceListId,
+          items,
+          paymentMethodIds: payments.map((p) => p.paymentMethodId),
+        })
+      : null;
+
+    if (promotion && Math.abs(promotion.subtotal - clientSubtotal) > 0.01) {
+      throw AppError.validation('Los precios de la promoción cambiaron, actualizá la venta');
+    }
+
+    const saleItems = items.map((item, index) => {
+      const resolved = promotion?.items[index];
+      return {
+        ...item,
+        unitPrice: resolved ? resolved.unitPrice : item.unitPrice,
+        discountAmount: resolved ? resolved.discountAmount : item.discountAmount ?? 0,
+        appliedPriceListCode: resolved ? resolved.appliedPriceListCode : item.appliedPriceListCode,
+        listUnitPrice: resolved ? resolved.listUnitPrice : null,
+      };
+    });
+
+    const subtotal = promotion
+      ? promotion.subtotal
+      : round2(
+          saleItems.reduce((acc, i) => acc + i.quantity * i.unitPrice - i.discountAmount, 0),
+        );
+
+    const manualDiscount = saleDiscount ?? 0;
+    const discountAmount = round2(manualDiscount + (promotion?.orderDiscount ?? 0));
+    const totalAmount = round2(subtotal - discountAmount);
+
+    if (promotion && totalAmount < -0.005) {
+      throw AppError.validation('El descuento supera el total de la venta');
+    }
 
     let finalPayments = [...payments];
     let linkedExchangeReturnId: string | null = null;
@@ -223,6 +293,11 @@ saleRouter.post('/', requirePermission('sales:create'), asyncHandler(async (req,
       }
 
       linkedExchangeReturnId = saleReturn.id;
+    } else if (promotion) {
+      const paidTotal = round2(finalPayments.reduce((acc, p) => acc + p.amount, 0));
+      if (paidTotal < totalAmount - 0.01) {
+        throw AppError.validation('Los pagos no cubren el total de la venta');
+      }
     }
 
     // Se registra lo que se aplica a la venta, no lo que entregó el cliente:
@@ -250,16 +325,22 @@ saleRouter.post('/', requirePermission('sales:create'), asyncHandler(async (req,
         totalAmount: new Decimal(totalAmount),
         notes,
         ...(customerId && { customerId }),
+        ...(promotion && {
+          promotionId: promotion.promotionId,
+          promotionName: promotion.promotionName,
+          promotionDiscount: new Decimal(promotion.savings),
+        }),
         details: {
-          create: items.map((i) => ({
+          create: saleItems.map((i) => ({
             productId: i.productId,
             quantity: i.quantity,
             unitPrice: new Decimal(i.unitPrice),
             unitCost: new Decimal(i.unitCost),
-            discountAmount: new Decimal(i.discountAmount ?? 0),
-            subtotal: new Decimal(i.quantity * i.unitPrice - (i.discountAmount ?? 0)),
+            discountAmount: new Decimal(i.discountAmount),
+            subtotal: new Decimal(round2(i.quantity * i.unitPrice - i.discountAmount)),
             appliedPriceListCode: i.appliedPriceListCode,
             ...(i.customName?.trim() && { customName: i.customName.trim() }),
+            ...(i.listUnitPrice != null && { listUnitPrice: new Decimal(i.listUnitPrice) }),
           })),
         },
       },

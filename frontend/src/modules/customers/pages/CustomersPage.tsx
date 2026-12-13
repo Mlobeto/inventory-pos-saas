@@ -25,6 +25,7 @@ import { Pagination } from '@/shared/components/ui/Pagination';
 import { useAuthStore } from '@/core/auth/authStore';
 import { ROUTES } from '@/router/routes';
 import type { PaginationMeta } from '@/shared/types/api.types';
+import { IVA_CONDITIONS_FACTURA_C, isCuit } from '../utils/ivaConditions';
 
 const CUSTOMER_TYPE_OPTIONS: { value: CustomerType; label: string }[] = [
   { value: 'CONSUMIDOR_FINAL', label: 'Consumidor Final' },
@@ -92,6 +93,8 @@ export default function CustomersPage() {
   } = useForm<CreateCustomerDto>();
 
   const watchedType = watch('type');
+  const watchedTaxId = watch('taxId');
+  const taxIdIsCuit = isCuit(watchedTaxId);
 
   const createMut = useMutation({
     mutationFn: createCustomer,
@@ -198,7 +201,7 @@ export default function CustomersPage() {
 
   function openCreate() {
     setEditing(null);
-    reset({ type: 'CONSUMIDOR_FINAL' });
+    reset({ type: 'CONSUMIDOR_FINAL', ivaCondition: null });
     setModalOpen(true);
   }
 
@@ -208,6 +211,7 @@ export default function CustomersPage() {
       type: c.type,
       name: c.name,
       taxId: c.taxId ?? '',
+      ivaCondition: c.ivaCondition ?? null,
       phone: c.phone ?? '',
       email: c.email ?? '',
       address: c.address ?? '',
@@ -226,6 +230,10 @@ export default function CustomersPage() {
   function onSubmit(values: CreateCustomerDto) {
     const payload: CreateCustomerDto = {
       ...values,
+      ivaCondition:
+        values.ivaCondition != null && values.ivaCondition !== ('' as unknown as number)
+          ? Number(values.ivaCondition)
+          : null,
       creditLimit: values.creditLimit ? Number(values.creditLimit) : undefined,
     };
     if (editing) {
@@ -424,6 +432,35 @@ export default function CustomersPage() {
                   : true,
             })}
           />
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1">
+              Condición frente al IVA{taxIdIsCuit ? ' *' : ''}
+            </label>
+            <select
+              className="block w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500"
+              {...register('ivaCondition', {
+                setValueAs: (v) => (v === '' || v == null ? null : Number(v)),
+                validate: (v) =>
+                  taxIdIsCuit && (v == null || Number.isNaN(Number(v)))
+                    ? 'Obligatoria cuando el cliente tiene CUIT'
+                    : true,
+              })}
+            >
+              <option value="">Sin especificar</option>
+              {IVA_CONDITIONS_FACTURA_C.map((o) => (
+                <option key={o.id} value={o.id}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            {errors.ivaCondition && (
+              <p className="text-red-500 text-xs mt-1">{String(errors.ivaCondition.message)}</p>
+            )}
+            <p className="text-xs text-gray-400 mt-1">
+              Obligatorio para facturar a un CUIT (RG 5616/2024).
+            </p>
+          </div>
 
           <div className="grid grid-cols-2 gap-3">
             <Input label="Teléfono" {...register('phone')} />

@@ -12,6 +12,20 @@ export const customerRouter = Router();
 
 customerRouter.use(authMiddleware, tenancyMiddleware);
 
+/** CUIT (11 dígitos) exige condición frente al IVA para poder pedir CAE. */
+function assertIvaConditionForTaxId(
+  taxId: string | null | undefined,
+  ivaCondition: number | null | undefined,
+) {
+  if (!taxId) return;
+  const clean = taxId.replace(/[-.\s]/g, '');
+  if (/^\d{11}$/.test(clean) && (ivaCondition == null || Number.isNaN(Number(ivaCondition)))) {
+    throw AppError.validation(
+      'La condición frente al IVA es obligatoria cuando el cliente tiene CUIT.',
+    );
+  }
+}
+
 // GET /api/customers
 customerRouter.get(
   '/',
@@ -45,6 +59,7 @@ customerRouter.get(
           type: true,
           name: true,
           taxId: true,
+          ivaCondition: true,
           email: true,
           phone: true,
           address: true,
@@ -82,16 +97,18 @@ customerRouter.post(
   '/',
   requirePermission('customers:write'),
   asyncHandler(async (req, res) => {
-    const { type, name, taxId, email, phone, address, notes, creditLimit } = req.body as {
-      type: CustomerType;
-      name: string;
-      taxId?: string;
-      email?: string;
-      phone?: string;
-      address?: string;
-      notes?: string;
-      creditLimit?: number;
-    };
+    const { type, name, taxId, ivaCondition, email, phone, address, notes, creditLimit } =
+      req.body as {
+        type: CustomerType;
+        name: string;
+        taxId?: string;
+        ivaCondition?: number | null;
+        email?: string;
+        phone?: string;
+        address?: string;
+        notes?: string;
+        creditLimit?: number;
+      };
 
     if (!name) throw AppError.validation('El nombre es requerido');
     if (!type || !Object.values(CustomerType).includes(type)) {
@@ -100,6 +117,7 @@ customerRouter.post(
     if (type === CustomerType.FACTURABLE && !taxId) {
       throw AppError.validation('El CUIT/DNI es requerido para clientes facturables');
     }
+    assertIvaConditionForTaxId(taxId, ivaCondition);
 
     const customer = await prisma.customer.create({
       data: {
@@ -107,6 +125,7 @@ customerRouter.post(
         type,
         name,
         taxId,
+        ivaCondition: ivaCondition ?? null,
         email,
         phone,
         address,
@@ -129,10 +148,22 @@ customerRouter.patch(
     });
     if (!existing) throw AppError.notFound('Cliente');
 
-    const { type, name, taxId, email, phone, address, notes, creditLimit, isActive } = req.body as {
+    const {
+      type,
+      name,
+      taxId,
+      ivaCondition,
+      email,
+      phone,
+      address,
+      notes,
+      creditLimit,
+      isActive,
+    } = req.body as {
       type?: CustomerType;
       name?: string;
       taxId?: string;
+      ivaCondition?: number | null;
       email?: string;
       phone?: string;
       address?: string;
@@ -146,12 +177,18 @@ customerRouter.patch(
       throw AppError.validation('El CUIT/DNI es requerido para clientes facturables');
     }
 
+    const resolvedTaxId = taxId !== undefined ? taxId : existing.taxId;
+    const resolvedIva =
+      ivaCondition !== undefined ? ivaCondition : existing.ivaCondition;
+    assertIvaConditionForTaxId(resolvedTaxId, resolvedIva);
+
     const updated = await prisma.customer.update({
       where: { id: req.params.id },
       data: {
         ...(type !== undefined && { type }),
         ...(name !== undefined && { name }),
         ...(taxId !== undefined && { taxId }),
+        ...(ivaCondition !== undefined && { ivaCondition }),
         ...(email !== undefined && { email }),
         ...(phone !== undefined && { phone }),
         ...(address !== undefined && { address }),

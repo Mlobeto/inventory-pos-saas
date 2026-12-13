@@ -4,10 +4,12 @@ import { useNavigate, Link, useLocation } from 'react-router-dom';
 import {
   Search, Plus, Minus, Trash2, CheckCircle, AlertCircle,
   ShoppingCart, Clock, ChevronDown, Printer, UserRound, X, UserPlus, ArrowLeftRight, Tag,
+  BadgePercent,
 } from 'lucide-react';
 import { createSale, type Sale } from '../api/salesApi';
 import { searchProducts, getMiscItemProduct, type Product } from '@/modules/products/api/productsApi';
 import { searchCustomers, createCustomer, CUSTOMER_TYPE_LABELS, type Customer as CustomerRecord, type CustomerType, type CreateCustomerDto } from '@/modules/customers/api/customersApi';
+import { IVA_CONDITIONS_FACTURA_C, isCuit } from '@/modules/customers/utils/ivaConditions';
 import {
   getPaymentMethods,
   getPriceTierMethods,
@@ -15,6 +17,18 @@ import {
 } from '@/modules/payment-methods/api/paymentMethodsApi';
 import { getCurrentShift } from '@/modules/cash-shifts/api/cashShiftsApi';
 import { getSaleReturn } from '@/modules/sale-returns/api/saleReturnsApi';
+import {
+  getAvailablePromotions,
+  promotionEffectLabel,
+  toPromotionRules,
+  type Promotion,
+} from '@/modules/promotions/api/promotionsApi';
+import {
+  applyPromotion,
+  isPromotionEligible,
+  paymentsAllowed,
+  type PricingItem,
+} from '@/modules/promotions/utils/promotionPricing';
 import { useAuthStore } from '@/core/auth/authStore';
 import { printThermalReceipt } from '../utils/thermalReceipt';
 import { Button } from '@/shared/components/ui/Button';
@@ -109,6 +123,12 @@ function SuccessScreen({
           ${parseFloat(sale.totalAmount).toLocaleString('es-AR', { minimumFractionDigits: 2 })}
         </strong>
       </p>
+      {sale.promotionName && parseFloat(sale.promotionDiscount ?? '0') > 0 && (
+        <p className="text-sm text-green-600">
+          Promo {sale.promotionName}: ahorró{' '}
+          {fmt(parseFloat(sale.promotionDiscount ?? '0'))}
+        </p>
+      )}
       <div className="flex flex-col gap-3 items-center mt-8">
         <Button
           size="lg"
@@ -151,6 +171,14 @@ export default function SaleNewPage() {
   const [formError, setFormError] = useState('');
   const [exchangeCredit, setExchangeCredit] = useState('');
 
+  // Promociones
+  const [promotionId, setPromotionId] = useState('');
+  const [promoAutoApplied, setPromoAutoApplied] = useState(false);
+  // Si la cajera la quita, no se vuelve a aplicar sola en esta venta
+  const [promoDismissed, setPromoDismissed] = useState(false);
+  // Aviso de que la promo automática se quitó sola
+  const [promoNotice, setPromoNotice] = useState('');
+
   // Cliente
   const [customerId, setCustomerId] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerRecord | null>(null);
@@ -162,6 +190,7 @@ export default function SaleNewPage() {
   const [quickCreateName, setQuickCreateName] = useState('');
   const [quickCreateType, setQuickCreateType] = useState<CustomerType>('CONSUMIDOR_FINAL');
   const [quickCreateTaxId, setQuickCreateTaxId] = useState('');
+  const [quickCreateIvaCondition, setQuickCreateIvaCondition] = useState('');
   const [quickCreatePhone, setQuickCreatePhone] = useState('');
   const [quickCreateEmail, setQuickCreateEmail] = useState('');
   const [quickCreateAddress, setQuickCreateAddress] = useState('');
@@ -246,6 +275,13 @@ export default function SaleNewPage() {
     staleTime: 60_000,
   });
 
+  const { data: availablePromos = [] } = useQuery({
+    queryKey: ['promotions-available'],
+    queryFn: getAvailablePromotions,
+    enabled: !!currentShift,
+    staleTime: 60_000,
+  });
+
   // Métodos de pago disponibles para cobrar (no son listas de precio, salvo CASH; excluir EXCHANGE_CREDIT del selector normal)
   const paymentMethods = allMethods.filter((m) => (!m.isPriceTier || m.code === 'CASH') && m.code !== 'EXCHANGE_CREDIT');
   const exchangeCreditMethod = allMethods.find((m) => m.code === 'EXCHANGE_CREDIT');
@@ -300,6 +336,35 @@ export default function SaleNewPage() {
     setPayments([{ rowId: newRowId(), methodId: defaultMethod.id, amount: '', ref: '' }]);
   }, [priceListId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // La lista de precios sigue al medio de cobro de la primera fila. Es el único lugar
+  // donde se sincronizan, así que también corre en la carga inicial y en una venta nueva.
+  const firstPaymentMethodId = payments[0]?.methodId ?? '';
+  useEffect(() => {
+    if (priceTierMethods.length === 0) return;
+
+    const currentCode = priceTierMethods.find((m) => m.id === priceListId)?.code;
+    // Mayorista y Vendedor las define el cliente, no el medio de pago
+    if (!currentCode || currentCode === 'WHOLESALE' || currentCode === 'VENDEDOR') return;
+
+    const firstCode = allMethods.find((m) => m.id === firstPaymentMethodId)?.code;
+    if (!firstCode) return;
+
+    const targetCode =
+      firstCode === 'CREDIT_ACCOUNT' && selectedCustomer?.type === 'VENDEDOR'
+        ? 'VENDEDOR'
+        : firstCode === 'CASH'
+        ? 'CASH'
+        : 'PUBLIC';
+    if (targetCode === currentCode) return;
+
+    const tier = priceTierMethods.find((m) => m.code === targetCode);
+    if (!tier || tier.id === priceListId) return;
+
+    // Lo disparó el cobro, no la cajera: los montos ya cargados no se resetean
+    skipPaymentReset.current = true;
+    setPriceListId(tier.id);
+  }, [firstPaymentMethodId, priceListId, priceTierMethods, allMethods, selectedCustomer?.type]);
+
   // ─── Cliente ────────────────────────────────────────────────────────────────
   function handleCustomerSelect(c: CustomerRecord | null) {
     setSelectedCustomer(c);
@@ -330,6 +395,7 @@ export default function SaleNewPage() {
     setQuickCreateName(customerSearch.trim());
     setQuickCreateType('CONSUMIDOR_FINAL');
     setQuickCreateTaxId('');
+    setQuickCreateIvaCondition('');
     setQuickCreatePhone('');
     setQuickCreateEmail('');
     setQuickCreateAddress('');
@@ -342,6 +408,10 @@ export default function SaleNewPage() {
 
   async function handleQuickCreate() {
     if (!quickCreateName.trim()) return;
+    if (isCuit(quickCreateTaxId) && !quickCreateIvaCondition) {
+      setQuickCreateError('La condición frente al IVA es obligatoria cuando el cliente tiene CUIT');
+      return;
+    }
     setQuickCreateLoading(true);
     setQuickCreateError('');
     try {
@@ -349,6 +419,7 @@ export default function SaleNewPage() {
         name: quickCreateName.trim(),
         type: quickCreateType,
         taxId: quickCreateTaxId.trim() || undefined,
+        ivaCondition: quickCreateIvaCondition ? Number(quickCreateIvaCondition) : null,
         phone: quickCreatePhone.trim() || undefined,
         email: quickCreateEmail.trim() || undefined,
         address: quickCreateAddress.trim() || undefined,
@@ -371,13 +442,101 @@ export default function SaleNewPage() {
   const selectedPriceTier = priceTierMethods.find((m) => m.id === priceListId);
   const priceListCode = selectedPriceTier?.code ?? '';
 
-  const cartSubtotal = cart.reduce((acc, item) => {
-    const price = getPrice(item, priceListId);
-    return acc + price * item.quantity - item.lineDiscount;
-  }, 0);
+  // El precio base de cada línea sale de la lista elegida. Si el producto no tiene
+  // precio en esa lista, la línea queda fuera de la promo, igual que en el backend.
+  const pricingItems: PricingItem[] = cart.map((item) => {
+    const pricesByPriceList: Record<string, number> = {};
+    for (const pp of item.productPrices) {
+      pricesByPriceList[pp.paymentMethodId] = parseFloat(pp.price);
+    }
+    const catalogBase = pricesByPriceList[priceListId];
+    return {
+      productId: item.productId,
+      quantity: item.quantity,
+      unitPrice: round2(getPrice(item, priceListId)),
+      pricesByPriceList,
+      appliedPriceListCode: item.isMisc ? 'MISC' : priceListCode,
+      customName: item.customName,
+      discountAmount: item.lineDiscount,
+      promotable: !item.isMisc && catalogBase != null && catalogBase > 0,
+    };
+  });
+
+  // Subtotal a precio de lista, antes de cualquier promo
+  const baseSubtotal = round2(
+    pricingItems.reduce((acc, i) => acc + i.quantity * i.unitPrice - (i.discountAmount ?? 0), 0),
+  );
+
+  // La promo se evalúa con el método elegido en cada fila, aunque el monto esté vacío
+  // o en 0: la cajera elige primero el medio y después carga el importe.
+  const selectedPaymentMethods = payments
+    .filter((p) => p.methodId)
+    .map((p) => ({
+      id: p.methodId,
+      code: allMethods.find((m) => m.id === p.methodId)?.code ?? null,
+    }));
+
+  const promoOptions = availablePromos.map((promo) => {
+    const rules = toPromotionRules(promo);
+    const eligibility = isPromotionEligible(rules, {
+      now: new Date(),
+      basePriceListId: priceListId,
+      baseSubtotal,
+    });
+    const paymentCheck = paymentsAllowed(rules, selectedPaymentMethods);
+    const outcome = eligibility.ok ? applyPromotion(rules, pricingItems, priceListId) : null;
+    const changesPrices = (outcome?.savings ?? 0) > 0;
+    return { promo, eligibility, paymentCheck, outcome, changesPrices };
+  });
+
+  function promoPaymentNames(promo: Promotion): string {
+    const names = promo.paymentMethodIds
+      .map((id) => allMethods.find((m) => m.id === id)?.name)
+      .filter(Boolean);
+    return names.join(' o ');
+  }
+
+  const selectedPromo = promoOptions.find((o) => o.promo.id === promotionId) ?? null;
+
+  // Error que bloquea la venta: hay que quitar la promo o corregir el cobro
+  const promoError = !selectedPromo
+    ? ''
+    : !selectedPromo.eligibility.ok
+    ? selectedPromo.eligibility.reason ?? 'La promoción no se puede aplicar'
+    : !selectedPromo.paymentCheck.ok
+    ? `Esta promo vale solo con ${promoPaymentNames(selectedPromo.promo)}`
+    : '';
+
+  const promoWarning =
+    selectedPromo && !promoError && !selectedPromo.changesPrices
+      ? 'La promo no cambia los precios de este carrito'
+      : '';
+
+  const promoPricing =
+    selectedPromo && !promoError && selectedPromo.changesPrices ? selectedPromo.outcome : null;
+
+  const effectiveLines = cart.map((item, index) => {
+    const fallbackCode = item.isMisc ? 'MISC' : priceListCode;
+    const base = pricingItems[index].unitPrice;
+    const line = promoPricing?.lines[index];
+    const applied = !!line?.applied;
+    const unitPrice = applied ? line!.unitPrice : base;
+    const lineDiscount = applied ? line!.lineDiscount : item.lineDiscount;
+    return {
+      unitPrice,
+      lineDiscount,
+      listUnitPrice: applied ? line!.listUnitPrice : null,
+      appliedPriceListCode: applied ? line!.appliedPriceListCode ?? fallbackCode : fallbackCode,
+      lineTotal: round2(unitPrice * item.quantity - lineDiscount),
+    };
+  });
+
+  const cartSubtotal = round2(effectiveLines.reduce((acc, line) => acc + line.lineTotal, 0));
+  const promoOrderDiscount = promoPricing?.orderDiscount ?? 0;
+  const promoSavings = promoPricing?.savings ?? 0;
 
   const discount = parseFloat(globalDiscount) || 0;
-  const totalAmount = Math.max(0, cartSubtotal - discount);
+  const totalAmount = Math.max(0, round2(cartSubtotal - discount - promoOrderDiscount));
   const linkedCreditAmount =
     exchangeReturnId && linkedReturn && !linkedReturn.replacementSaleId
       ? Math.min(Number(linkedReturn.totalAmount), totalAmount)
@@ -401,6 +560,50 @@ export default function SaleNewPage() {
       return [{ ...prev[0], amount: targetStr }];
     });
   }, [totalAmount, exchangeCreditAmount, isSingleCreditAccountPayment, cart.length]);
+
+  // Promo automática. Se recalcula en cada render, así que sigue a los cambios de
+  // medio de pago, lista de precios, carrito y cliente. Las que dependen de la forma
+  // de pago esperan a que haya un método elegido.
+  const autoPromoCandidateId =
+    promoOptions.find(
+      (o) =>
+        o.promo.autoApply &&
+        o.eligibility.ok &&
+        o.paymentCheck.ok &&
+        o.changesPrices &&
+        (o.promo.paymentMethodIds.length === 0 || selectedPaymentMethods.length > 0),
+    )?.promo.id ?? '';
+
+  useEffect(() => {
+    if (!autoPromoCandidateId || promotionId || promoDismissed) return;
+    setPromotionId(autoPromoCandidateId);
+    setPromoAutoApplied(true);
+    setPromoNotice('');
+  }, [autoPromoCandidateId, promotionId, promoDismissed]);
+
+  // Si la promo automática deja de ser válida se quita sola y se avisa, sin bloquear la
+  // venta. La elegida a mano se mantiene y muestra el error, para que la cajera decida.
+  const autoPromoRemovalNotice =
+    promoAutoApplied && selectedPromo && promoError
+      ? !selectedPromo.paymentCheck.ok
+        ? `Se quitó la promo ${selectedPromo.promo.name} porque el medio de pago no está habilitado`
+        : `Se quitó la promo ${selectedPromo.promo.name}: ${promoError.toLowerCase()}`
+      : '';
+
+  useEffect(() => {
+    if (!autoPromoRemovalNotice) return;
+    setPromotionId('');
+    setPromoAutoApplied(false);
+    setPromoNotice(autoPromoRemovalNotice);
+  }, [autoPromoRemovalNotice]);
+
+  function selectPromotion(id: string) {
+    setPromotionId(id);
+    setPromoAutoApplied(false);
+    setPromoDismissed(!id);
+    setPromoNotice('');
+    setFormError('');
+  }
 
   // ─── Acciones del carrito ─────────────────────────────────────────────────────
   // Mantener ref actualizada para evitar stale closure en effects
@@ -535,6 +738,11 @@ export default function SaleNewPage() {
         (err as { response?: { data?: { message?: string } } })?.response?.data?.message ??
         'Error al registrar la venta';
       setFormError(msg);
+      // Si el servidor recalculó distinto, las promos vigentes cambiaron: se refrescan
+      // sin tocar el carrito para que la cajera vuelva a confirmar.
+      if (msg.toLowerCase().includes('promoci')) {
+        queryClient.invalidateQueries({ queryKey: ['promotions-available'] });
+      }
     },
   });
 
@@ -542,6 +750,7 @@ export default function SaleNewPage() {
     setFormError('');
     if (!priceListId) { setFormError('Seleccioná una lista de precios'); return; }
     if (cart.length === 0) { setFormError('Agregá al menos un producto al carrito'); return; }
+    if (promoError) { setFormError(promoError); return; }
 
     const hasNoPrice = cart.some((item) => !item.isMisc && getPrice(item, priceListId) === 0);
     if (hasNoPrice) {
@@ -616,24 +825,31 @@ export default function SaleNewPage() {
     }
 
     createMut.mutate({
-      items: cart.map((item) => ({
-        productId: item.productId,
-        quantity: item.quantity,
-        unitPrice: getPrice(item, priceListId),
-        unitCost: 0,
-        discountAmount: item.lineDiscount || undefined,
-        appliedPriceListCode: item.isMisc ? 'MISC' : priceListCode,
-        ...(item.isMisc && item.customName && { customName: item.customName }),
-      })),
+      // Precios ya con la promo aplicada; el servidor los recalcula y los verifica
+      items: cart.map((item, index) => {
+        const line = effectiveLines[index];
+        return {
+          productId: item.productId,
+          quantity: item.quantity,
+          unitPrice: line.unitPrice,
+          unitCost: 0,
+          discountAmount: line.lineDiscount || undefined,
+          appliedPriceListCode: line.appliedPriceListCode,
+          ...(item.isMisc && item.customName && { customName: item.customName }),
+        };
+      }),
       payments: appliedPayments.map((p) => ({
         paymentMethodId: p.methodId,
         amount: p.amount,
         reference: p.ref || undefined,
       })),
       notes: notes || undefined,
+      // Solo el descuento manual: el de la promo lo calcula el backend
       discountAmount: discount || undefined,
       customerId: customerId || undefined,
       exchangeReturnId: exchangeReturnId || undefined,
+      promotionId: promoPricing ? promotionId : undefined,
+      basePriceListId: priceListId,
     });
   }
 
@@ -650,6 +866,10 @@ export default function SaleNewPage() {
     setSelectedCustomer(null);
     setCustomerSearch('');
     setQuickCreateOpen(false);
+    setPromotionId('');
+    setPromoAutoApplied(false);
+    setPromoDismissed(false);
+    setPromoNotice('');
     setPayments([
       {
         rowId: newRowId(),
@@ -677,7 +897,7 @@ export default function SaleNewPage() {
         sale={completedSale}
         onNew={resetForm}
         cashierName={cashierName}
-        discountAmount={parseFloat(globalDiscount) || 0}
+        discountAmount={parseFloat(completedSale.discountAmount) || 0}
       />
     );
 
@@ -792,6 +1012,24 @@ export default function SaleNewPage() {
                     onChange={(e) => setQuickCreateTaxId(e.target.value)}
                     className="w-full border border-gray-300 rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500"
                   />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-gray-500 mb-1">
+                    Condición frente al IVA{isCuit(quickCreateTaxId) ? ' *' : ''}
+                  </label>
+                  <select
+                    value={quickCreateIvaCondition}
+                    onChange={(e) => setQuickCreateIvaCondition(e.target.value)}
+                    className="w-full border border-gray-300 rounded-md px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500"
+                  >
+                    <option value="">Sin especificar</option>
+                    {IVA_CONDITIONS_FACTURA_C.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {o.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
@@ -1130,10 +1368,12 @@ export default function SaleNewPage() {
               </div>
 
               <div className="divide-y divide-gray-100 max-h-72 overflow-y-auto">
-                {cart.map((item) => {
-                  const unitPrice = getPrice(item, priceListId);
-                  const lineTotal = unitPrice * item.quantity - item.lineDiscount;
-                  const noPrice = !item.isMisc && unitPrice === 0 && priceListId;
+                {cart.map((item, index) => {
+                  const line = effectiveLines[index];
+                  const unitPrice = line.unitPrice;
+                  const lineTotal = line.lineTotal;
+                  const listUnitPrice = line.listUnitPrice;
+                  const noPrice = !item.isMisc && getPrice(item, priceListId) === 0 && priceListId;
 
                   return (
                     <div key={item.cartKey} className="px-4 py-3">
@@ -1194,9 +1434,22 @@ export default function SaleNewPage() {
                           ) : (
                             <>
                               <p className="text-sm font-bold text-gray-900">{fmt(lineTotal)}</p>
-                              <p className="text-xs text-gray-400">
-                                {fmt(unitPrice)} × {item.quantity}
-                              </p>
+                              {listUnitPrice != null && listUnitPrice > unitPrice ? (
+                                <p className="text-xs text-gray-400">
+                                  <span className="line-through">{fmt(listUnitPrice)}</span>{' '}
+                                  <span className="text-green-600 font-medium">
+                                    {fmt(unitPrice)}
+                                  </span>{' '}
+                                  × {item.quantity}
+                                </p>
+                              ) : (
+                                <p className="text-xs text-gray-400">
+                                  {listUnitPrice != null && line.lineDiscount > 0 && (
+                                    <span className="text-green-600 font-medium mr-1">Promo</span>
+                                  )}
+                                  {fmt(unitPrice)} × {item.quantity}
+                                </p>
+                              )}
                             </>
                           )}
                         </div>
@@ -1211,6 +1464,80 @@ export default function SaleNewPage() {
           {/* Totales */}
           {cart.length > 0 && (
             <div className="bg-white rounded-xl border border-gray-200 shadow-sm p-4 space-y-3">
+              {/* Promoción */}
+              {availablePromos.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2">
+                    <label className="text-sm text-gray-500 flex-shrink-0 w-24">Promoción:</label>
+                    <select
+                      value={promotionId}
+                      onChange={(e) => selectPromotion(e.target.value)}
+                      className="flex-1 min-w-0 border border-gray-300 rounded-md px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500"
+                    >
+                      <option value="">Sin promoción</option>
+                      {promoOptions.map((option) => (
+                        <option
+                          key={option.promo.id}
+                          value={option.promo.id}
+                          disabled={!option.eligibility.ok}
+                        >
+                          {option.promo.name} · {promotionEffectLabel(option.promo)}
+                          {option.eligibility.ok ? '' : ` — ${option.eligibility.reason}`}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {promoPricing && promoAutoApplied && (
+                    <div className="flex items-start gap-2 bg-green-50 border border-green-200 rounded-lg px-3 py-2 text-xs text-green-800">
+                      <BadgePercent className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
+                      <span className="flex-1">
+                        Promo aplicada: <strong>{selectedPromo?.promo.name}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => selectPromotion('')}
+                        className="text-green-700 hover:text-red-500 font-medium"
+                      >
+                        Quitar
+                      </button>
+                    </div>
+                  )}
+
+                  {promoError && (
+                    <div className="flex items-start gap-2 bg-red-50 border border-red-200 rounded-lg px-3 py-2 text-xs text-red-700">
+                      <AlertCircle className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
+                      <span className="flex-1">{promoError}</span>
+                      <button
+                        type="button"
+                        onClick={() => selectPromotion('')}
+                        className="text-red-600 hover:text-red-800 font-medium"
+                      >
+                        Quitar
+                      </button>
+                    </div>
+                  )}
+
+                  {promoNotice && (
+                    <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-800">
+                      <AlertCircle className="h-3.5 w-3.5 flex-shrink-0 mt-0.5" />
+                      <span className="flex-1">{promoNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setPromoNotice('')}
+                        className="text-amber-700 hover:text-amber-900 font-medium"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {promoWarning && (
+                    <p className="text-xs text-amber-600">{promoWarning}</p>
+                  )}
+                </div>
+              )}
+
               {/* Descuento global */}
               <div className="flex items-center gap-2">
                 <label className="text-sm text-gray-500 flex-shrink-0 w-24">Descuento:</label>
@@ -1232,8 +1559,14 @@ export default function SaleNewPage() {
 
               <div className="flex justify-between text-sm text-gray-500">
                 <span>Subtotal</span>
-                <span>{fmt(cartSubtotal)}</span>
+                <span>{fmt(baseSubtotal)}</span>
               </div>
+              {promoSavings > 0 && selectedPromo && (
+                <div className="flex justify-between text-sm text-green-600">
+                  <span className="truncate pr-2">Promo {selectedPromo.promo.name}</span>
+                  <span className="flex-shrink-0">-{fmt(promoSavings)}</span>
+                </div>
+              )}
               {discount > 0 && (
                 <div className="flex justify-between text-sm text-red-500">
                   <span>Descuento</span>
@@ -1258,33 +1591,7 @@ export default function SaleNewPage() {
                   <div key={row.rowId} className="flex gap-2 items-center">
                     <select
                       value={row.methodId}
-                      onChange={(e) => {
-                        updatePayment(row.rowId, 'methodId', e.target.value);
-                        const selectedMethod = paymentMethods.find((m) => m.id === e.target.value);
-                        // Sincronizar lista de precios según método de pago (solo primera fila)
-                        const isFirstRow = payments[0]?.rowId === row.rowId;
-                        if (isFirstRow && priceTierMethods.length > 0) {
-                          let tierCode: string | null = null;
-                          if (selectedMethod?.code === 'CASH') {
-                            tierCode = 'CASH';
-                          } else if (
-                            selectedMethod?.code === 'CREDIT_ACCOUNT' &&
-                            selectedCustomer?.type === 'VENDEDOR'
-                          ) {
-                            tierCode = 'VENDEDOR';
-                          }
-                          if (tierCode) {
-                            const tier =
-                              priceTierMethods.find((m) => m.code === tierCode) ??
-                              priceTierMethods.find((m) => m.code === 'PUBLIC') ??
-                              priceTierMethods[0];
-                            if (tier && tier.id !== priceListId) {
-                              skipPaymentReset.current = true;
-                              setPriceListId(tier.id);
-                            }
-                          }
-                        }
-                      }}
+                      onChange={(e) => updatePayment(row.rowId, 'methodId', e.target.value)}
                       className="flex-1 border border-gray-300 rounded-md text-sm px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-brand-500 min-w-0"
                     >
                       <option value="">Método...</option>
@@ -1415,7 +1722,7 @@ export default function SaleNewPage() {
             <Button
               className="w-full"
               size="lg"
-              disabled={cart.length === 0 || !priceListId}
+              disabled={cart.length === 0 || !priceListId || !!promoError}
               isLoading={createMut.isPending}
               onClick={handleSubmit}
             >

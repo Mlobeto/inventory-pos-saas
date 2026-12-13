@@ -87,7 +87,13 @@ function InvoiceModal({
     <Modal
       isOpen={isOpen}
       onClose={handleClose}
-      title={result ? 'Comprobante emitido' : `Emitir Factura C — Venta #${sale.saleNumber}`}
+      title={
+        result
+          ? 'Comprobante emitido'
+          : sale.afipInvoice?.status === 'ERROR'
+          ? `Reintentar Factura C — Venta #${sale.saleNumber}`
+          : `Emitir Factura C — Venta #${sale.saleNumber}`
+      }
       size="sm"
     >
       {result ? (
@@ -147,6 +153,15 @@ function InvoiceModal({
             Se va a emitir una <strong>Factura C</strong> a AFIP por esta venta.
           </p>
 
+          {sale.afipInvoice?.status === 'ERROR' && sale.afipInvoice.errorMessage && (
+            <div className="flex items-start gap-2 p-3 bg-amber-50 border border-amber-200 rounded-lg">
+              <AlertCircle className="h-4 w-4 text-amber-600 mt-0.5 flex-shrink-0" />
+              <p className="text-xs text-amber-800">
+                Último error: {sale.afipInvoice.errorMessage}
+              </p>
+            </div>
+          )}
+
           <div className="bg-gray-50 rounded-lg p-3 text-sm space-y-1">
             <div className="flex justify-between">
               <span className="text-gray-500">Receptor:</span>
@@ -181,7 +196,11 @@ function InvoiceModal({
                 mutation.mutate();
               }}
             >
-              {mutation.isPending ? 'Enviando a AFIP...' : 'Emitir comprobante'}
+              {mutation.isPending
+                ? 'Contactando AFIP...'
+                : sale.afipInvoice?.status === 'ERROR'
+                ? 'Reintentar'
+                : 'Emitir Factura C'}
             </Button>
           </div>
         </div>
@@ -247,6 +266,17 @@ function SaleDetailModal({
             )}
           </div>
 
+          {sale.promotionName && (
+            <div className="flex items-center gap-2">
+              <Badge variant="green">Promo: {sale.promotionName}</Badge>
+              {parseFloat(sale.promotionDiscount ?? '0') > 0 && (
+                <span className="text-sm text-green-600">
+                  Ahorro {fmt(sale.promotionDiscount!)}
+                </span>
+              )}
+            </div>
+          )}
+
           {/* Productos */}
           {sale.details && sale.details.length > 0 && (
             <div>
@@ -271,7 +301,14 @@ function SaleDetailModal({
                           </div>
                         </td>
                         <td className="px-4 py-2 text-center">{d.quantity}</td>
-                        <td className="px-4 py-2 text-right">{fmt(d.unitPrice)}</td>
+                        <td className="px-4 py-2 text-right">
+                          {d.listUnitPrice && parseFloat(d.listUnitPrice) > parseFloat(d.unitPrice) && (
+                            <span className="text-xs text-gray-400 line-through mr-1">
+                              {fmt(d.listUnitPrice)}
+                            </span>
+                          )}
+                          {fmt(d.unitPrice)}
+                        </td>
                         <td className="px-4 py-2 text-right font-medium">{fmt(d.subtotal)}</td>
                       </tr>
                     ))}
@@ -579,6 +616,11 @@ export default function SalesListPage() {
                     {String(r.afipInvoice.invoiceNumber).padStart(8, '0')}
                   </span>
                 )}
+                {r.afipInvoice?.status === 'ERROR' && (
+                  <span className="text-xs text-red-600" title={r.afipInvoice.errorMessage ?? undefined}>
+                    FC error
+                  </span>
+                )}
               </div>
             ),
           },
@@ -595,14 +637,14 @@ export default function SalesListPage() {
                 >
                   Ver
                 </Button>
-                {r.status === 'COMPLETED' && !r.afipInvoice && (
+                {r.status === 'COMPLETED' && (!r.afipInvoice || r.afipInvoice.status === 'ERROR') && (
                   <Button
                     size="sm"
                     variant="secondary"
                     leftIcon={<Receipt className="h-3.5 w-3.5" />}
                     onClick={() => setInvoiceTarget(r)}
                   >
-                    Facturar
+                    {r.afipInvoice?.status === 'ERROR' ? 'Reintentar FC' : 'Facturar'}
                   </Button>
                 )}
                 {r.afipInvoice?.status === 'AUTHORIZED' && (

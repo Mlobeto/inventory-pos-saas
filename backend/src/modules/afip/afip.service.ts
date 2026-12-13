@@ -180,8 +180,203 @@ function parseDocInfo(taxId?: string | null): { docType: number; docNumber: stri
   return { docType: 99, docNumber: '0' };
 }
 
+/**
+ * Códigos de CondicionIVAReceptorId válidos para Factura C (clase C).
+ * Fuente: FEParamGetCondicionIvaReceptor (WSFEv1). Ver `npm run afip:condicion-iva`.
+ * 5 = Consumidor Final (default cuando no hay CUIT).
+ */
+export const AFIP_IVA_CONSUMIDOR_FINAL = 5;
+
+/**
+ * Resuelve CondicionIVAReceptorId según RG 5616/2024.
+ * Con CUIT (DocTipo 80) la condición tiene que estar cargada en el cliente;
+ * con DNI o sin identificar se asume Consumidor Final.
+ */
+export function resolveCondicionIvaReceptor(params: {
+  docType: number;
+  ivaCondition?: number | null;
+  customerName?: string | null;
+}): number {
+  if (params.ivaCondition != null) return params.ivaCondition;
+
+  if (params.docType === 99 || params.docType === 96) {
+    return AFIP_IVA_CONSUMIDOR_FINAL;
+  }
+
+  if (params.docType === 80) {
+    const who = params.customerName?.trim() || 'el cliente';
+    throw AppError.validation(
+      `Falta la condición frente al IVA del cliente ${who}. Cargala en la ficha del cliente.`,
+    );
+  }
+
+  return AFIP_IVA_CONSUMIDOR_FINAL;
+}
+
+/** Argentina sin horario de verano: offset fijo UTC-3. */
+const ARGENTINA_OFFSET_MS = 3 * 60 * 60 * 1000;
+
+/** Partes de calendario en hora de Argentina. */
+function argentinaYmdParts(date: Date): { y: number; m: number; d: number } {
+  const shifted = new Date(date.getTime() - ARGENTINA_OFFSET_MS);
+  return {
+    y: shifted.getUTCFullYear(),
+    m: shifted.getUTCMonth() + 1,
+    d: shifted.getUTCDate(),
+  };
+}
+
+/** Date → yyyymmdd en calendario argentino. */
 function toAfipDateInt(date: Date): number {
-  return parseInt(date.toISOString().slice(0, 10).replace(/-/g, ''), 10);
+  const { y, m, d } = argentinaYmdParts(date);
+  return y * 10000 + m * 100 + d;
+}
+
+/** Hoy (Argentina) como yyyymmdd. */
+function argentinaTodayYmd(): number {
+  return toAfipDateInt(new Date());
+}
+
+/** Suma días a un yyyymmdd (calendario gregoriano, sin TZ). */
+function addDaysToYmd(ymd: number, days: number): number {
+  const y = Math.floor(ymd / 10000);
+  const m = Math.floor((ymd % 10000) / 100);
+  const d = ymd % 100;
+  const utc = Date.UTC(y, m - 1, d + days);
+  const dt = new Date(utc);
+  return (
+    dt.getUTCFullYear() * 10000 + (dt.getUTCMonth() + 1) * 100 + dt.getUTCDate()
+  );
+}
+
+/** yyyymmdd / "yyyymmdd" → "YYYY-MM-DD" para el QR. */
+function afipDateIntToIso(ymd: number | string): string {
+  const s = String(ymd).padStart(8, '0');
+  return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+}
+
+/**
+ * Elige CbteFch para Concepto 1 (Productos) según WSFEv1:
+ * - rango N-5 … N+5 respecto del día de generación (hoy AR)
+ * - no puede exceder el mes de presentación
+ * - no puede ser anterior a la fecha del último comprobante del mismo PtoVta/tipo
+ *
+ * Si la fecha de la venta no cumple, se usa hoy.
+ */
+function resolveCbteFch(saleDate: Date, lastVoucherDateYmd: number | null): number {
+  const today = argentinaTodayYmd();
+  const saleYmd = toAfipDateInt(saleDate);
+  const minYmd = addDaysToYmd(today, -5);
+  const maxYmd = addDaysToYmd(today, 5);
+  const todayMonth = Math.floor(today / 100);
+  const saleMonth = Math.floor(saleYmd / 100);
+
+  const inRange = saleYmd >= minYmd && saleYmd <= maxYmd;
+  const samePresentationMonth = saleMonth === todayMonth;
+  const notBeforeLast =
+    lastVoucherDateYmd == null || saleYmd >= lastVoucherDateYmd;
+
+  if (inRange && samePresentationMonth && notBeforeLast) {
+    return saleYmd;
+  }
+
+  // Hoy suele cumplir el rango; si el último comprobante es posterior (raro), lo respetamos
+  // siempre que siga dentro de N+5.
+  let chosen = today;
+  if (lastVoucherDateYmd != null && chosen < lastVoucherDateYmd) {
+    chosen = lastVoucherDateYmd <= maxYmd ? lastVoucherDateYmd : today;
+  }
+  return chosen;
+}
+
+interface RecoveredVoucher {
+  invoiceNumber: number;
+  cae: string;
+  caeExpiry: string;
+  invoiceDate: string;
+}
+
+/**
+ * En un reintento tras error de comunicación, AFIP pudo haber autorizado el CAE
+ * sin que nosotros lo hayamos recibido. Si el último comprobante del PtoVta
+ * coincide en importe y documento y nadie lo tiene guardado, lo adoptamos.
+ */
+function voucherMatchesSale(
+  info: Record<string, unknown>,
+  totalAmount: number,
+  docType: number,
+  docNumber: string,
+): boolean {
+  const impTotal = Number(info.ImpTotal);
+  if (Number.isNaN(impTotal) || Math.abs(impTotal - totalAmount) > 0.01) return false;
+  if (Number(info.DocTipo) !== docType) return false;
+  const infoDoc = String(info.DocNro ?? '0');
+  const expectedDoc = String(parseInt(docNumber, 10) || 0);
+  return infoDoc === expectedDoc;
+}
+
+function recoveredFromInfo(
+  invoiceNumber: number,
+  info: Record<string, unknown>,
+): RecoveredVoucher | null {
+  const cae = String(info.CodAutorizacion ?? info.CAE ?? '');
+  if (!cae) return null;
+  return {
+    invoiceNumber,
+    cae,
+    caeExpiry: String(info.FchVto ?? info.CAEFchVto ?? ''),
+    invoiceDate: String(info.CbteFch ?? argentinaTodayYmd()),
+  };
+}
+
+async function tryRecoverAuthorizedVoucher(
+  afip: {
+    ElectronicBilling: {
+      getLastVoucher: (pos: number, type: number) => Promise<number>;
+      getVoucherInfo: (
+        number: number,
+        pos: number,
+        type: number,
+      ) => Promise<Record<string, unknown> | null>;
+    };
+  },
+  params: {
+    tenantId: string;
+    pointOfSale: number;
+    invoiceType: number;
+    totalAmount: number;
+    docType: number;
+    docNumber: string;
+  },
+): Promise<RecoveredVoucher | null> {
+  const last: number = await afip.ElectronicBilling.getLastVoucher(
+    params.pointOfSale,
+    params.invoiceType,
+  );
+  if (!last || last < 1) return null;
+
+  const alreadySaved = await prisma.afipInvoice.findFirst({
+    where: {
+      tenantId: params.tenantId,
+      pointOfSale: params.pointOfSale,
+      invoiceType: params.invoiceType,
+      invoiceNumber: last,
+      status: 'AUTHORIZED',
+    },
+    select: { id: true },
+  });
+  if (alreadySaved) return null;
+
+  const info = await afip.ElectronicBilling.getVoucherInfo(
+    last,
+    params.pointOfSale,
+    params.invoiceType,
+  );
+  if (!info) return null;
+  if (!voucherMatchesSale(info, params.totalAmount, params.docType, params.docNumber)) {
+    return null;
+  }
+  return recoveredFromInfo(last, info);
 }
 
 /**
@@ -190,7 +385,8 @@ function toAfipDateInt(date: Date): number {
  */
 async function buildAfipQR(params: {
   cuit: string;
-  date: Date;
+  /** Fecha del comprobante como yyyymmdd o Date */
+  invoiceDate: number | string | Date;
   pointOfSale: number;
   invoiceType: number;
   invoiceNumber: number;
@@ -199,7 +395,10 @@ async function buildAfipQR(params: {
   docNumber: string;
   cae: string;
 }): Promise<string> {
-  const dateStr = params.date.toISOString().slice(0, 10); // YYYY-MM-DD
+  const dateStr =
+    params.invoiceDate instanceof Date
+      ? afipDateIntToIso(toAfipDateInt(params.invoiceDate))
+      : afipDateIntToIso(params.invoiceDate);
 
   const qrPayload = {
     ver: 1,
@@ -241,7 +440,7 @@ export async function createAfipInvoice(
   const sale = await prisma.sale.findFirst({
     where: { id: saleId, tenantId },
     include: {
-      customer: { select: { name: true, taxId: true, type: true } },
+      customer: { select: { name: true, taxId: true, type: true, ivaCondition: true } },
       afipInvoice: true,
     },
   });
@@ -249,49 +448,209 @@ export async function createAfipInvoice(
   if (!sale) throw AppError.notFound('Venta');
   if (sale.status === 'CANCELLED')
     throw AppError.validation('No se puede facturar una venta anulada.');
-  if (sale.afipInvoice)
+
+  // Si ya hay CAE no se vuelve a emitir. Un ERROR sí se puede reintentar
+  // (mismo registro), que es el caso típico desde el 1/12/2026 sin CondicionIVAReceptorId.
+  if (sale.afipInvoice && sale.afipInvoice.status !== 'ERROR') {
     throw AppError.validation('Esta venta ya tiene comprobante electrónico.');
+  }
 
   // ── Configuración AFIP ─────────────────────────────────────────────────────
   const settings = await getTenantAfipSettings(tenantId);
   const { docType, docNumber } = parseDocInfo(sale.customer?.taxId);
   const totalAmount = parseFloat(sale.totalAmount.toString());
-  const invoiceDateInt = toAfipDateInt(new Date(sale.createdAt));
+  const isRetry = !!sale.afipInvoice;
 
-  // ── Crear registro pendiente ────────────────────────────────────────────────
-  const record = await prisma.afipInvoice.create({
-    data: {
-      tenantId,
-      saleId,
-      invoiceType: 11,
-      pointOfSale: settings.pointOfSale,
-      invoiceNumber: 0,
-      concept: 1,
-      invoiceDate: String(invoiceDateInt),
+  // ── Crear o reutilizar el registro (parte en ERROR) ─────────────────────────
+  const record =
+    sale.afipInvoice ??
+    (await prisma.afipInvoice.create({
+      data: {
+        tenantId,
+        saleId,
+        invoiceType: 11,
+        pointOfSale: settings.pointOfSale,
+        invoiceNumber: 0,
+        concept: 1,
+        invoiceDate: String(argentinaTodayYmd()),
+        docType,
+        docNumber,
+        totalAmount: sale.totalAmount,
+        status: 'ERROR',
+      },
+    }));
+
+  // Si reintentamos, refrescamos los datos del receptor por si se cargó la condición IVA
+  if (isRetry) {
+    await prisma.afipInvoice.update({
+      where: { id: record.id },
+      data: {
+        pointOfSale: settings.pointOfSale,
+        docType,
+        docNumber,
+        totalAmount: sale.totalAmount,
+        errorMessage: null,
+      },
+    });
+  }
+
+  // ── Condición frente al IVA del receptor (RG 5616/2024) ─────────────────────
+  let condicionIva: number;
+  try {
+    condicionIva = resolveCondicionIvaReceptor({
       docType,
-      docNumber,
-      totalAmount: sale.totalAmount,
-      status: 'ERROR',
-    },
-  });
+      ivaCondition: sale.customer?.ivaCondition,
+      customerName: sale.customer?.name,
+    });
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error ? err.message : 'Falta la condición frente al IVA del cliente.';
+    await prisma.afipInvoice.update({
+      where: { id: record.id },
+      data: { status: 'ERROR', errorMessage: message },
+    });
+    throw err instanceof AppError ? err : AppError.validation(message);
+  }
 
   // ── Llamar AFIP ────────────────────────────────────────────────────────────
   try {
     const afip = buildAfipClient(settings);
+    const invoiceType = 11;
+
+    // Reintento tras timeout/caída: AFIP pudo haber autorizado el CAE sin respuesta.
+    // Si el último comprobante coincide en importe y documento, lo adoptamos.
+    if (isRetry) {
+      const recovered = await tryRecoverAuthorizedVoucher(afip, {
+        tenantId,
+        pointOfSale: settings.pointOfSale,
+        invoiceType,
+        totalAmount,
+        docType,
+        docNumber,
+      });
+      if (recovered) {
+        const updated = await prisma.afipInvoice.update({
+          where: { id: record.id },
+          data: {
+            invoiceNumber: recovered.invoiceNumber,
+            invoiceDate: recovered.invoiceDate,
+            cae: recovered.cae,
+            caeExpiry: recovered.caeExpiry || null,
+            status: 'AUTHORIZED',
+            errorMessage: null,
+          },
+        });
+
+        let qrCode: string | undefined;
+        try {
+          qrCode = await buildAfipQR({
+            cuit: settings.cuit,
+            invoiceDate: recovered.invoiceDate,
+            pointOfSale: settings.pointOfSale,
+            invoiceType,
+            invoiceNumber: recovered.invoiceNumber,
+            totalAmount,
+            docType,
+            docNumber,
+            cae: recovered.cae,
+          });
+        } catch {
+          // QR no bloquea
+        }
+
+        return { ...updated, totalAmount: updated.totalAmount.toString(), qrCode };
+      }
+    }
 
     const lastVoucher: number = await afip.ElectronicBilling.getLastVoucher(
       settings.pointOfSale,
-      11,
+      invoiceType,
     );
     const nextNumber = lastVoucher + 1;
+
+    // Fecha del último comprobante: tope inferior de CbteFch (WSFEv1)
+    let lastVoucherDateYmd: number | null = null;
+    if (lastVoucher > 0) {
+      try {
+        const lastInfo = await afip.ElectronicBilling.getVoucherInfo(
+          lastVoucher,
+          settings.pointOfSale,
+          invoiceType,
+        );
+        if (lastInfo?.CbteFch) {
+          lastVoucherDateYmd = parseInt(String(lastInfo.CbteFch), 10);
+        }
+      } catch {
+        // Si no se puede consultar, seguimos sin tope inferior explícito
+      }
+    }
+
+    // Por si getLastVoucher quedó atrás tras un timeout: el número esperado
+    // (last+1) ya puede estar autorizado.
+    if (isRetry) {
+      try {
+        const expectedInfo = await afip.ElectronicBilling.getVoucherInfo(
+          nextNumber,
+          settings.pointOfSale,
+          invoiceType,
+        );
+        if (
+          expectedInfo &&
+          voucherMatchesSale(expectedInfo, totalAmount, docType, docNumber)
+        ) {
+          const recovered = recoveredFromInfo(nextNumber, expectedInfo);
+          if (recovered) {
+            const updated = await prisma.afipInvoice.update({
+              where: { id: record.id },
+              data: {
+                invoiceNumber: recovered.invoiceNumber,
+                invoiceDate: recovered.invoiceDate,
+                cae: recovered.cae,
+                caeExpiry: recovered.caeExpiry || null,
+                status: 'AUTHORIZED',
+                errorMessage: null,
+              },
+            });
+            let qrCode: string | undefined;
+            try {
+              qrCode = await buildAfipQR({
+                cuit: settings.cuit,
+                invoiceDate: recovered.invoiceDate,
+                pointOfSale: settings.pointOfSale,
+                invoiceType,
+                invoiceNumber: recovered.invoiceNumber,
+                totalAmount,
+                docType,
+                docNumber,
+                cae: recovered.cae,
+              });
+            } catch {
+              // QR no bloquea
+            }
+            return { ...updated, totalAmount: updated.totalAmount.toString(), qrCode };
+          }
+        }
+      } catch {
+        // No existe o falló la consulta: seguimos a pedir CAE nuevo
+      }
+    }
+
+    // Concepto 1: N-5…N+5, mismo mes de presentación, >= último comprobante
+    const invoiceDateInt = resolveCbteFch(new Date(sale.createdAt), lastVoucherDateYmd);
+
+    await prisma.afipInvoice.update({
+      where: { id: record.id },
+      data: { invoiceDate: String(invoiceDateInt) },
+    });
 
     const voucherData = {
       CantReg: 1,
       PtoVta: settings.pointOfSale,
-      CbteTipo: 11,
+      CbteTipo: invoiceType,
       Concepto: 1,
       DocTipo: docType,
       DocNro: parseInt(docNumber, 10) || 0,
+      CondicionIVAReceptorId: condicionIva,
       CbteDesde: nextNumber,
       CbteHasta: nextNumber,
       CbteFch: invoiceDateInt,
@@ -311,6 +670,7 @@ export async function createAfipInvoice(
       where: { id: record.id },
       data: {
         invoiceNumber: nextNumber,
+        invoiceDate: String(invoiceDateInt),
         cae: result.CAE,
         caeExpiry: result.CAEFchVto,
         status: 'AUTHORIZED',
@@ -319,14 +679,13 @@ export async function createAfipInvoice(
       },
     });
 
-    // Generar QR AFIP
     let qrCode: string | undefined;
     try {
       qrCode = await buildAfipQR({
         cuit: settings.cuit,
-        date: new Date(sale.createdAt),
+        invoiceDate: invoiceDateInt,
         pointOfSale: settings.pointOfSale,
-        invoiceType: 11,
+        invoiceType,
         invoiceNumber: nextNumber,
         totalAmount,
         docType,
@@ -388,7 +747,7 @@ export async function getInvoiceWithDetails(tenantId: string, saleId: string) {
       const settings = await getTenantAfipSettings(tenantId);
       qrCode = await buildAfipQR({
         cuit: settings.cuit,
-        date: new Date(invoice.invoiceDate),
+        invoiceDate: invoice.invoiceDate,
         pointOfSale: invoice.pointOfSale,
         invoiceType: invoice.invoiceType,
         invoiceNumber: invoice.invoiceNumber,

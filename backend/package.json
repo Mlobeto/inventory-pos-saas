@@ -5,6 +5,9 @@
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only --exit-child src/server.ts",
     "build": "tsc --project tsconfig.json",
+    "test:promotions": "ts-node --project tsconfig.prisma.json src/modules/promotions/promotion.pricing.test.ts",
+    "afip:condicion-iva": "ts-node --project tsconfig.prisma.json scripts/afip-condicion-iva.ts",
+    "afip:errores": "ts-node --project tsconfig.prisma.json scripts/afip-invoice-errors.ts",
     "start": "node dist/server.js",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",

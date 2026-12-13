@@ -27,6 +27,10 @@ function fmt(amount: string | number): string {
   );
 }
 
+function round2(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface ReturnLineItem {
   saleDetailId: string;
@@ -97,7 +101,8 @@ function NewReturnWizard({
           productCode: d.product.internalCode,
           originalQty: d.quantity,
           alreadyReturnedQty: already,
-          unitPrice: parseFloat(d.unitPrice),
+          // Desde el subtotal para devolver lo realmente cobrado (promos y descuentos de línea)
+          unitPrice: round2(parseFloat(d.subtotal) / d.quantity),
           selected: available > 0,
           returnQty: available > 0 ? available : 0,
           condition: 'GOOD' as ReturnItemCondition,

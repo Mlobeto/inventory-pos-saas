@@ -29,6 +29,7 @@ import {
   Key,
   FileText,
   Wifi,
+  Download,
 } from 'lucide-react';
 
 // ─── Small helpers ────────────────────────────────────────────────────────────
@@ -75,13 +76,29 @@ function CopyButton({ text }: { text: string }) {
   };
   return (
     <button
+      type="button"
       onClick={copy}
       className="flex items-center gap-1.5 text-xs text-brand-600 hover:text-brand-800 font-medium"
     >
       {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-      {copied ? 'Copiado' : 'Copiar'}
+      {copied ? 'Copiado' : 'Copiar texto'}
     </button>
   );
+}
+
+/** Descarga el CSR como archivo .csr (PEM, sin BOM, saltos \n) para subirlo a ARCA. */
+function downloadCsrFile(csrPem: string, cuit: string) {
+  const normalized = csrPem.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const blob = new Blob([normalized], { type: 'text/plain;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const safeCuit = (cuit.replace(/\D/g, '') || 'sin-cuit');
+  a.href = url;
+  a.download = `pedido-${safeCuit}.csr`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 function StepCircle({ n, done, active }: { n: number; done: boolean; active: boolean }) {
@@ -185,12 +202,36 @@ export default function AfipSettingsPage() {
   const testMut = useMutation({
     mutationFn: testAfipConnection,
     onSuccess: (data) => {
-      setTestResult(JSON.stringify(data, null, 2));
+      const payload = data as {
+        mode?: string;
+        cuit?: string;
+        pointOfSale?: number;
+        server?: {
+          AppServer?: string;
+          DbServer?: string;
+          AuthServer?: string;
+        };
+      };
+      const server = payload.server ?? {};
+      const lines = [
+        `Modo: ${payload.mode ?? '—'}`,
+        `CUIT: ${payload.cuit ?? '—'}`,
+        `Punto de venta: ${payload.pointOfSale ?? '—'}`,
+        '',
+        `AppServer:  ${server.AppServer ?? '—'}`,
+        `DbServer:   ${server.DbServer ?? '—'}`,
+        `AuthServer: ${server.AuthServer ?? '—'}`,
+      ];
+      setTestResult(lines.join('\n'));
       setTestError(null);
     },
     onError: (err: unknown) => {
+      // El backend responde { success: false, error: { message, code } }
+      const data = (err as { response?: { data?: { error?: { message?: string }; message?: string } } })
+        ?.response?.data;
       const msg =
-        (err as { response?: { data?: { message?: string } } })?.response?.data?.message ??
+        data?.error?.message ??
+        data?.message ??
         (err as Error).message ??
         'Error de conexión';
       setTestError(msg);
@@ -380,27 +421,42 @@ export default function AfipSettingsPage() {
               </Button>
 
               {step1Done && !generateCsrMut.isPending && (
-                <p className="text-xs text-amber-700 mt-2">
-                  ⚠ Regenerar claves invalidará el certificado actual. Solo hacelo si el anterior
-                  fue comprometido o expiró.
-                </p>
+                <div className="mt-3 flex items-start gap-2 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                  <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+                  <p>
+                    Si regenerás las claves, el certificado anterior deja de servir y hay que
+                    pedir uno nuevo en ARCA.
+                  </p>
+                </div>
               )}
 
               {/* CSR display */}
               {csrDisplay && (
                 <div className="mt-4">
-                  <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                     <span className="text-sm font-medium text-gray-700">
-                      CSR generado — subilo a AFIP:
+                      CSR generado — descargalo y subilo a ARCA:
                     </span>
-                    <CopyButton text={csrDisplay} />
+                    <div className="flex items-center gap-3">
+                      <CopyButton text={csrDisplay} />
+                      <Button
+                        size="sm"
+                        leftIcon={<Download className="h-3.5 w-3.5" />}
+                        onClick={() => downloadCsrFile(csrDisplay, cuit)}
+                      >
+                        Descargar archivo .csr
+                      </Button>
+                    </div>
                   </div>
                   <textarea
                     readOnly
-                    rows={8}
+                    rows={6}
                     value={csrDisplay}
                     className="w-full border border-gray-200 bg-gray-50 rounded-md px-3 py-2 text-xs font-mono focus:outline-none resize-none"
                   />
+                  <p className="text-xs text-gray-400 mt-1.5">
+                    Archivo: <code className="bg-gray-100 px-1 rounded">pedido-{cuit.replace(/\D/g, '') || '…'}.csr</code>
+                  </p>
                 </div>
               )}
             </div>
@@ -416,11 +472,12 @@ export default function AfipSettingsPage() {
               <div className="flex items-center gap-2 mb-1">
                 <ExternalLink className="h-4 w-4 text-gray-500" />
                 <span className="font-semibold text-gray-900 text-sm">
-                  Registrar en AFIP y vincular el servicio
+                  Subir el CSR en ARCA y autorizar Facturación Electrónica
                 </span>
               </div>
               <p className="text-sm text-gray-500 mb-4">
-                Con el CSR del paso 1 en mano, seguí estos pasos en el portal de AFIP:
+                ARCA pide <strong>subir un archivo CSR (PKCS#10)</strong>, no pegar texto. Usá el
+                archivo descargado en el paso 1.
               </p>
 
               <ol className="space-y-3 text-sm">
@@ -448,10 +505,9 @@ export default function AfipSettingsPage() {
                     b
                   </span>
                   <div>
-                    Buscá el servicio{' '}
-                    <strong>"Administración de Certificados Digitales"</strong> en el menú de
-                    servicios habilitados. Si no aparece, agregalo desde{' '}
-                    <em>Mis Servicios → Agregar servicio</em>.
+                    Abrí <strong>"Administración de Certificados Digitales"</strong>. Si no
+                    aparece, agregalo desde <em>Mis Servicios → Agregar servicio</em>. Elegí el
+                    contribuyente (CUIT {cuit || '—'}).
                   </div>
                 </li>
 
@@ -460,10 +516,9 @@ export default function AfipSettingsPage() {
                     c
                   </span>
                   <div>
-                    Hacé clic en <strong>"Agregar alias"</strong> o{' '}
-                    <strong>"Nuevo certificado"</strong>. Ponele cualquier nombre (ej:{' '}
-                    <code className="bg-gray-100 px-1 rounded text-xs">facturacion-negocio</code>
-                    ).
+                    Hacé clic en <strong>"Agregar alias"</strong>. Escribí un alias simple,{' '}
+                    <strong>sin espacios ni acentos</strong> (ej:{' '}
+                    <code className="bg-gray-100 px-1 rounded text-xs">facturacion</code>).
                   </div>
                 </li>
 
@@ -472,13 +527,19 @@ export default function AfipSettingsPage() {
                     d
                   </span>
                   <div>
-                    En el campo <strong>"Certificado (CSR)"</strong>, pegá el contenido completo
-                    del CSR del paso 1 (desde <code className="bg-gray-100 px-1 rounded text-xs">-----BEGIN CERTIFICATE REQUEST-----</code> hasta{' '}
-                    <code className="bg-gray-100 px-1 rounded text-xs">-----END CERTIFICATE REQUEST-----</code>
-                    ). Confirmá.
+                    En <strong>"Seleccionar archivo"</strong> elegí el{' '}
+                    <code className="bg-gray-100 px-1 rounded text-xs">.csr</code> descargado
+                    (pedido-{cuit.replace(/\D/g, '') || '…'}.csr) y confirmá con{' '}
+                    <strong>"Agregar alias"</strong>.
                     {csrDisplay && (
                       <div className="mt-2">
-                        <CopyButton text={csrDisplay} />
+                        <Button
+                          size="sm"
+                          leftIcon={<Download className="h-3.5 w-3.5" />}
+                          onClick={() => downloadCsrFile(csrDisplay, cuit)}
+                        >
+                          Descargar archivo .csr
+                        </Button>
                       </div>
                     )}
                   </div>
@@ -489,10 +550,8 @@ export default function AfipSettingsPage() {
                     e
                   </span>
                   <div>
-                    <strong>Descargá el certificado</strong> generado (archivo{' '}
-                    <code className="bg-gray-100 px-1 rounded text-xs">.crt</code> o{' '}
-                    <code className="bg-gray-100 px-1 rounded text-xs">.pem</code>). Lo necesitás
-                    en el paso 3.
+                    <strong>Descargá el certificado</strong> (.crt). Abrilo con el Bloc de notas,
+                    copiá todo el contenido y pegalo en el paso 3 de esta pantalla.
                   </div>
                 </li>
 
@@ -501,17 +560,19 @@ export default function AfipSettingsPage() {
                     f
                   </span>
                   <div>
-                    Andá a <strong>"Administración de Relaciones de Clave Fiscal"</strong>. Agregá
-                    una relación:{' '}
+                    Andá a <strong>"Administrador de Relaciones de Clave Fiscal"</strong> y
+                    autorizá ese alias para el servicio{' '}
+                    <strong>"Facturación Electrónica"</strong> (wsfe):
                     <ul className="list-disc ml-4 mt-1 space-y-0.5 text-gray-600">
                       <li>
-                        <strong>Servicio:</strong> Factura Electrónica — WSFE
+                        <strong>Servicio:</strong> Facturación Electrónica (wsfe)
                       </li>
                       <li>
                         <strong>Representado:</strong> CUIT {cuit || '—'}
                       </li>
                       <li>
-                        <strong>Computadora:</strong> el alias que creaste en el paso c
+                        <strong>Computadora / Alias:</strong> el que creaste en el paso c (ej.
+                        facturacion)
                       </li>
                     </ul>
                   </div>
@@ -539,7 +600,8 @@ export default function AfipSettingsPage() {
               </div>
               <p className="text-sm text-gray-500 mb-3">
                 Abrí el archivo <code className="bg-gray-100 px-1 rounded text-xs">.crt</code>{' '}
-                descargado de AFIP con un editor de texto y pegá su contenido completo acá abajo.
+                descargado de ARCA con el Bloc de notas, copiá todo el contenido y pegalo acá
+                abajo.
               </p>
 
               <textarea

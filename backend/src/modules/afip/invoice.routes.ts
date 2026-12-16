@@ -6,10 +6,12 @@ import { prisma } from '../../config/database';
 import { successResponse } from '../../core/utils/response';
 import { AppError } from '../../core/errors/AppError';
 import {
+  buildAfipClient,
   createAfipInvoice,
   getInvoiceWithDetails,
   getTenantAfipSettings,
   generateCsrForTenant,
+  withAfipCall,
 } from './afip.service';
 
 // ─── Sales invoice routes — mounted under /api/sales ─────────────────────────
@@ -180,26 +182,10 @@ afipSettingsRouter.get(
   requirePermission('sales:read'),
   asyncHandler(async (req, res) => {
     const settings = await getTenantAfipSettings(req.tenantId);
-
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const Afip = require('@afipsdk/afip.js');
-    const path = require('path');
-    const fs = require('fs');
-
-    const storageDir = path.join(process.cwd(), 'storage', 'afip', settings.cuit);
-    fs.mkdirSync(storageDir, { recursive: true });
-
-    const config: Record<string, unknown> = {
-      CUIT: parseInt(settings.cuit, 10),
-      production: settings.production,
-      res_folder: storageDir,
-      ta_folder: storageDir,
-    };
-    if (settings.cert) config.cert = settings.cert;
-    if (settings.key) config.key = settings.key;
-
-    const afip = new Afip(config);
-    const serverStatus = await afip.ElectronicBilling.getServerStatus();
+    const afip = buildAfipClient(settings);
+    const serverStatus = await withAfipCall('getServerStatus', () =>
+      afip.ElectronicBilling.getServerStatus(),
+    );
 
     res.json(
       successResponse({

@@ -15,6 +15,14 @@ const envSchema = z.object({
   JWT_REFRESH_SECRET: z.string().min(32, 'JWT_REFRESH_SECRET debe tener al menos 32 caracteres'),
   JWT_REFRESH_EXPIRES_IN: z.string().default('30d'),
   CORS_ORIGINS: z.string().default('http://localhost:5173'),
+  /**
+   * Tokens de Afip SDK (app.afipsdk.com). Distintos por ambiente.
+   * Opcionales en el schema para no tumbar el arranque; buildAfipClient exige el del modo activo.
+   */
+  AFIP_SDK_TOKEN_DEV: z.string().optional(),
+  AFIP_SDK_TOKEN_PROD: z.string().optional(),
+  /** @deprecated Preferí AFIP_SDK_TOKEN_DEV / AFIP_SDK_TOKEN_PROD. Se mantiene como fallback. */
+  AFIP_SDK_ACCESS_TOKEN: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);

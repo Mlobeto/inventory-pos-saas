@@ -7,11 +7,11 @@
  *
  * Toma el certificado del primer tenant que tenga AFIP configurado y fuerza
  * homologación, así la consulta no depende del entorno productivo.
+ * Requiere AFIP_SDK_ACCESS_TOKEN en el .env (token de app.afipsdk.com).
  */
-import path from 'path';
-import fs from 'fs';
 import dotenv from 'dotenv';
 import { PrismaClient } from '@prisma/client';
+import { buildAfipClient, type AfipSettings } from '../src/modules/afip/afip.service';
 
 dotenv.config();
 
@@ -46,25 +46,19 @@ async function main() {
     process.exit(1);
   }
 
-  const cuit = String(found.afip!.cuit);
-  console.log(`Tenant: ${found.tenant.name}`);
-  console.log(`CUIT:   ${cuit}`);
-  console.log('Entorno: homologación\n');
-
-  // eslint-disable-next-line @typescript-eslint/no-var-requires
-  const Afip = require('@afipsdk/afip.js');
-
-  const storageDir = path.join(process.cwd(), 'storage', 'afip', `${cuit}-homo`);
-  fs.mkdirSync(storageDir, { recursive: true });
-
-  const afip = new Afip({
-    CUIT: parseInt(cuit, 10),
-    production: false,
+  const settings: AfipSettings = {
+    cuit: String(found.afip!.cuit),
     cert: String(found.afip!.cert),
     key: String(found.afip!.key),
-    res_folder: storageDir,
-    ta_folder: storageDir,
-  });
+    pointOfSale: Number(found.afip!.pointOfSale ?? 1),
+    production: false, // siempre homologación para este script
+  };
+
+  console.log(`Tenant: ${found.tenant.name}`);
+  console.log(`CUIT:   ${settings.cuit}`);
+  console.log('Entorno: homologación\n');
+
+  const afip = buildAfipClient(settings);
 
   // Sin ClaseCmp AFIP devuelve toda la tabla; con 'C' filtra las válidas para Factura C.
   const result = await afip.ElectronicBilling.executeRequest('FEParamGetCondicionIvaReceptor', {

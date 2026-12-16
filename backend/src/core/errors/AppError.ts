@@ -46,6 +46,16 @@ export class AppError extends Error {
     return new AppError(message, 422, ErrorCode.VALIDATION_ERROR, details);
   }
 
+  /** Rechazo de validación de AFIP/ARCA (p.ej. CondicionIVA, CbteFch). */
+  static badRequest(message: string, details?: unknown): AppError {
+    return new AppError(message, 400, ErrorCode.VALIDATION_ERROR, details);
+  }
+
+  /** Falla de comunicación con Afip SDK / AFIP (timeout, 5xx, red). */
+  static badGateway(message: string, details?: unknown): AppError {
+    return new AppError(message, 502, ErrorCode.INTERNAL_ERROR, details);
+  }
+
   static tenantNotFound(): AppError {
     return new AppError('Tenant no encontrado', 404, ErrorCode.TENANT_NOT_FOUND);
   }

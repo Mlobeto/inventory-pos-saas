@@ -23,7 +23,9 @@ import { promisify } from 'util';
 import * as forge from 'node-forge';
 import QRCode from 'qrcode';
 import { prisma } from '../../config/database';
+import { env } from '../../config/env';
 import { AppError } from '../../core/errors/AppError';
+import { logger } from '../../core/utils/logger';
 
 const generateKeyPairAsync = promisify(generateKeyPair);
 
@@ -108,10 +110,13 @@ export async function generateCsrForTenant(
 
   const csr = forge.pki.createCertificationRequest();
   csr.publicKey = pubKey;
+  // ARCA exige serialNumber = "CUIT <cuit>" (palabra CUIT + espacio + número).
+  // commonName es el nombre del sistema; organizationName la razón social.
   csr.setSubject([
     { name: 'countryName', value: 'AR' },
     { name: 'organizationName', value: businessName || `CUIT ${cuit}` },
-    { name: 'commonName', value: `CUIT ${cuit}` },
+    { name: 'commonName', value: 'facturacion' },
+    { name: 'serialNumber', type: '2.5.4.5', value: `CUIT ${cuit}` },
   ]);
   csr.sign(privKey, forge.md.sha256.create());
 
@@ -145,7 +150,24 @@ export async function generateCsrForTenant(
   return { csr: csrPem };
 }
 
-function buildAfipClient(settings: AfipSettings) {
+/**
+ * Cliente del SDK Afip. Desde @afipsdk/afip.js 1.2+ el tráfico va por
+ * app.afipsdk.com y hace falta AFIP_SDK_ACCESS_TOKEN en el servidor.
+ */
+export function buildAfipClient(settings: AfipSettings) {
+  const accessToken = settings.production
+    ? env.AFIP_SDK_TOKEN_PROD || env.AFIP_SDK_ACCESS_TOKEN
+    : env.AFIP_SDK_TOKEN_DEV || env.AFIP_SDK_ACCESS_TOKEN;
+
+  if (!accessToken) {
+    const needed = settings.production ? 'AFIP_SDK_TOKEN_PROD' : 'AFIP_SDK_TOKEN_DEV';
+    throw AppError.validation(
+      `Falta configurar ${needed} en el servidor (modo ${
+        settings.production ? 'producción' : 'homologación'
+      }). También se acepta AFIP_SDK_ACCESS_TOKEN como fallback.`,
+    );
+  }
+
   // SDK uses CommonJS — import at runtime to avoid top-level errors
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const Afip = require('@afipsdk/afip.js');
@@ -156,6 +178,7 @@ function buildAfipClient(settings: AfipSettings) {
   const config: Record<string, unknown> = {
     CUIT: parseInt(settings.cuit, 10),
     production: settings.production,
+    access_token: accessToken,
     res_folder: storageDir,
     ta_folder: storageDir,
   };
@@ -164,6 +187,86 @@ function buildAfipClient(settings: AfipSettings) {
   if (settings.key) config.key = settings.key;
 
   return new Afip(config);
+}
+
+/** Extrae el mensaje útil del error del SDK / AFIP. */
+function extractAfipErrorMessage(err: unknown): string {
+  if (!err || typeof err !== 'object') {
+    return err instanceof Error ? err.message : 'Error desconocido al contactar AFIP';
+  }
+
+  const e = err as {
+    message?: string;
+    data?: unknown;
+    status?: number;
+  };
+
+  const data = e.data;
+  if (typeof data === 'string' && data.trim()) return data.trim();
+  if (data && typeof data === 'object') {
+    const d = data as Record<string, unknown>;
+    if (typeof d.message === 'string' && d.message.trim()) return d.message.trim();
+    if (typeof d.error === 'string' && d.error.trim()) return d.error.trim();
+    if (d.error && typeof d.error === 'object') {
+      const nested = (d.error as { message?: string }).message;
+      if (typeof nested === 'string' && nested.trim()) return nested.trim();
+    }
+    // Algunos rechazos de WSFE vienen como lista de Err[{ Code, Msg }]
+    const errors = (d.Errors as { Err?: unknown } | undefined)?.Err
+      ?? (d as { Err?: unknown }).Err;
+    const errList = Array.isArray(errors) ? errors : errors ? [errors] : [];
+    const msgs = errList
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const row = item as { Code?: unknown; Msg?: unknown };
+        if (row.Msg == null) return null;
+        return row.Code != null ? `${row.Code}: ${row.Msg}` : String(row.Msg);
+      })
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join(' · ');
+  }
+
+  if (typeof e.message === 'string' && e.message.trim()) return e.message.trim();
+  return 'Error desconocido al contactar AFIP';
+}
+
+function isAfipValidationFailure(err: unknown, message: string): boolean {
+  const status =
+    err && typeof err === 'object' && 'status' in err
+      ? Number((err as { status?: number }).status)
+      : undefined;
+
+  if (status === 400 || status === 422) return true;
+  if (status != null && status >= 500) return false;
+
+  return /validaci[oó]n|rechaz|observaci|CondicionIVA|CbteFch|DocTipo|DocNro|1024\d|100\d{2}/i.test(
+    message,
+  );
+}
+
+/** Convierte un error del SDK en AppError 400 (validación) o 502 (comunicación). */
+export function mapAfipError(err: unknown): AppError {
+  if (err instanceof AppError) return err;
+  const message = extractAfipErrorMessage(err);
+  if (isAfipValidationFailure(err, message)) {
+    return AppError.badRequest(message);
+  }
+  return AppError.badGateway(message);
+}
+
+/** Ejecuta una llamada al SDK, loguea el fallo completo y lo mapea a AppError. */
+export async function withAfipCall<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err: unknown) {
+    logger.error(`AFIP ${label} falló`, {
+      message: err instanceof Error ? err.message : String(err),
+      status: err && typeof err === 'object' ? (err as { status?: number }).status : undefined,
+      data: err && typeof err === 'object' ? (err as { data?: unknown }).data : undefined,
+      stack: err instanceof Error ? err.stack : undefined,
+    });
+    throw mapAfipError(err);
+  }
 }
 
 /**
@@ -562,9 +665,8 @@ export async function createAfipInvoice(
       }
     }
 
-    const lastVoucher: number = await afip.ElectronicBilling.getLastVoucher(
-      settings.pointOfSale,
-      invoiceType,
+    const lastVoucher: number = await withAfipCall('getLastVoucher', () =>
+      afip.ElectronicBilling.getLastVoucher(settings.pointOfSale, invoiceType),
     );
     const nextNumber = lastVoucher + 1;
 
@@ -664,7 +766,11 @@ export async function createAfipInvoice(
       MonCotiz: 1,
     };
 
-    const result = await afip.ElectronicBilling.createVoucher(voucherData);
+    const result = await withAfipCall<{
+      CAE: string;
+      CAEFchVto: string;
+      Observaciones?: unknown;
+    }>('createVoucher', () => afip.ElectronicBilling.createVoucher(voucherData));
 
     const updated = await prisma.afipInvoice.update({
       where: { id: record.id },
@@ -698,12 +804,12 @@ export async function createAfipInvoice(
 
     return { ...updated, totalAmount: updated.totalAmount.toString(), qrCode };
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Error desconocido al contactar AFIP';
+    const mapped = mapAfipError(err);
     await prisma.afipInvoice.update({
       where: { id: record.id },
-      data: { status: 'ERROR', errorMessage: message },
+      data: { status: 'ERROR', errorMessage: mapped.message },
     });
-    throw new Error(`Error AFIP: ${message}`);
+    throw mapped;
   }
 }
 

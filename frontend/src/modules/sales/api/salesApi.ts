@@ -210,3 +210,17 @@ export async function testAfipConnection(): Promise<unknown> {
   const res = await apiClient.get('/api/afip/status');
   return res.data.data;
 }
+
+export interface AfipAuthCheck {
+  ok: boolean;
+  lastVoucher: number;
+  pointOfSale: number;
+  mode: string;
+  message: string;
+}
+
+/** Verifica autorización wsfe (getLastVoucher). */
+export async function checkAfipAuth(): Promise<AfipAuthCheck> {
+  const res = await apiClient.get('/api/afip/check-auth');
+  return res.data.data;
+}

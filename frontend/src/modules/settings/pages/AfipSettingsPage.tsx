@@ -16,6 +16,7 @@ import {
   saveAfipSettings,
   generateCsr,
   testAfipConnection,
+  checkAfipAuth,
   type AfipConfig,
 } from '@/modules/sales/api/salesApi';
 import { Button } from '@/shared/components/ui/Button';
@@ -149,6 +150,8 @@ export default function AfipSettingsPage() {
   const [certSavedMsg, setCertSavedMsg] = useState('');
   const [testResult, setTestResult] = useState<string | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
+  const [authResult, setAuthResult] = useState<string | null>(null);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   // Populate form when settings load
   useEffect(() => {
@@ -199,6 +202,12 @@ export default function AfipSettingsPage() {
     },
   });
 
+  function afipErrorMessage(err: unknown, fallback: string): string {
+    const data = (err as { response?: { data?: { error?: { message?: string }; message?: string } } })
+      ?.response?.data;
+    return data?.error?.message ?? data?.message ?? (err as Error).message ?? fallback;
+  }
+
   const testMut = useMutation({
     mutationFn: testAfipConnection,
     onSuccess: (data) => {
@@ -226,16 +235,20 @@ export default function AfipSettingsPage() {
       setTestError(null);
     },
     onError: (err: unknown) => {
-      // El backend responde { success: false, error: { message, code } }
-      const data = (err as { response?: { data?: { error?: { message?: string }; message?: string } } })
-        ?.response?.data;
-      const msg =
-        data?.error?.message ??
-        data?.message ??
-        (err as Error).message ??
-        'Error de conexión';
-      setTestError(msg);
+      setTestError(afipErrorMessage(err, 'Error de conexión'));
       setTestResult(null);
+    },
+  });
+
+  const authMut = useMutation({
+    mutationFn: checkAfipAuth,
+    onSuccess: (data) => {
+      setAuthResult(data.message);
+      setAuthError(null);
+    },
+    onError: (err: unknown) => {
+      setAuthError(afipErrorMessage(err, 'No se pudo verificar la autorización'));
+      setAuthResult(null);
     },
   });
 
@@ -246,6 +259,7 @@ export default function AfipSettingsPage() {
   const step1Active = !step1Done;
   const step2Active = step1Done && !step3Done;
   const step3Active = step1Done && !step3Done;
+  const step4Active = step1Done && step3Done;
 
   if (isLoading) {
     return <div className="text-sm text-gray-500">Cargando configuración...</div>;
@@ -472,65 +486,52 @@ export default function AfipSettingsPage() {
               <div className="flex items-center gap-2 mb-1">
                 <ExternalLink className="h-4 w-4 text-gray-500" />
                 <span className="font-semibold text-gray-900 text-sm">
-                  Subir el CSR en ARCA y autorizar Facturación Electrónica
+                  Registrar en AFIP y vincular el servicio
                 </span>
               </div>
-              <p className="text-sm text-gray-500 mb-4">
-                ARCA pide <strong>subir un archivo CSR (PKCS#10)</strong>, no pegar texto. Usá el
-                archivo descargado en el paso 1.
+              <p className="text-sm text-gray-500 mb-3">
+                Ingresá a{' '}
+                <a
+                  href="https://auth.afip.gob.ar/contribuyente/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-brand-600 underline font-medium inline-flex items-center gap-0.5"
+                >
+                  auth.afip.gob.ar <ExternalLink className="h-3 w-3" />
+                </a>{' '}
+                con tu CUIT <strong>{cuit || '(configurá el CUIT primero)'}</strong> y clave fiscal
+                nivel 3. Hay <strong>dos partes</strong>: primero el certificado, después la
+                autorización para facturar.
               </p>
 
-              <ol className="space-y-3 text-sm">
-                <li className="flex gap-3">
-                  <span className="flex-shrink-0 w-6 h-6 rounded-full bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center">
-                    a
-                  </span>
-                  <div>
-                    Ingresá a{' '}
-                    <a
-                      href="https://auth.afip.gob.ar/contribuyente/"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="text-brand-600 underline font-medium inline-flex items-center gap-0.5"
-                    >
-                      auth.afip.gob.ar <ExternalLink className="h-3 w-3" />
-                    </a>{' '}
-                    con tu CUIT <strong>{cuit || '(configurá el CUIT primero)'}</strong> y clave
-                    fiscal nivel 3.
-                  </div>
-                </li>
+              <div className="flex items-start gap-2 text-sm text-red-800 bg-red-50 border border-red-200 rounded-lg px-3 py-2 mb-4">
+                <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+                <p>
+                  Sin el paso B, ARCA rechaza las facturas aunque el certificado esté cargado.
+                </p>
+              </div>
 
-                <li className="flex gap-3">
-                  <span className="flex-shrink-0 w-6 h-6 rounded-full bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center">
-                    b
-                  </span>
-                  <div>
-                    Abrí <strong>"Administración de Certificados Digitales"</strong>. Si no
-                    aparece, agregalo desde <em>Mis Servicios → Agregar servicio</em>. Elegí el
-                    contribuyente (CUIT {cuit || '—'}).
-                  </div>
-                </li>
-
-                <li className="flex gap-3">
-                  <span className="flex-shrink-0 w-6 h-6 rounded-full bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center">
-                    c
-                  </span>
-                  <div>
-                    Hacé clic en <strong>"Agregar alias"</strong>. Escribí un alias simple,{' '}
-                    <strong>sin espacios ni acentos</strong> (ej:{' '}
+              {/* 2A */}
+              <div className="border border-gray-200 rounded-lg p-4 mb-3 space-y-2">
+                <h4 className="text-sm font-semibold text-gray-900">
+                  A. Obtener el certificado
+                </h4>
+                <p className="text-xs text-gray-500">
+                  Servicio: <strong>Administración de Certificados Digitales</strong>
+                  {cuit ? ` · CUIT ${cuit}` : ''}. ARCA pide subir un archivo .csr, no pegar texto.
+                </p>
+                <ol className="list-decimal ml-4 space-y-1.5 text-sm text-gray-700">
+                  <li>
+                    Abrí el servicio. Si no aparece, agregalo desde{' '}
+                    <em>Mis Servicios → Agregar servicio</em>. Elegí el contribuyente.
+                  </li>
+                  <li>
+                    <strong>Agregar alias</strong>: nombre simple, sin espacios ni acentos (ej.{' '}
                     <code className="bg-gray-100 px-1 rounded text-xs">facturacion</code>).
-                  </div>
-                </li>
-
-                <li className="flex gap-3">
-                  <span className="flex-shrink-0 w-6 h-6 rounded-full bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center">
-                    d
-                  </span>
-                  <div>
-                    En <strong>"Seleccionar archivo"</strong> elegí el{' '}
-                    <code className="bg-gray-100 px-1 rounded text-xs">.csr</code> descargado
-                    (pedido-{cuit.replace(/\D/g, '') || '…'}.csr) y confirmá con{' '}
-                    <strong>"Agregar alias"</strong>.
+                  </li>
+                  <li>
+                    <strong>Seleccionar archivo</strong> con el .csr descargado (pedido-
+                    {cuit.replace(/\D/g, '') || '…'}.csr) → <strong>Agregar alias</strong>.
                     {csrDisplay && (
                       <div className="mt-2">
                         <Button
@@ -542,42 +543,39 @@ export default function AfipSettingsPage() {
                         </Button>
                       </div>
                     )}
-                  </div>
-                </li>
+                  </li>
+                  <li>
+                    Entrá al alias y <strong>descargá el certificado .crt</strong>. Abrilo con el
+                    Bloc de notas y usá el contenido en el paso 3.
+                  </li>
+                </ol>
+              </div>
 
-                <li className="flex gap-3">
-                  <span className="flex-shrink-0 w-6 h-6 rounded-full bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center">
-                    e
-                  </span>
-                  <div>
-                    <strong>Descargá el certificado</strong> (.crt). Abrilo con el Bloc de notas,
-                    copiá todo el contenido y pegalo en el paso 3 de esta pantalla.
-                  </div>
-                </li>
-
-                <li className="flex gap-3">
-                  <span className="flex-shrink-0 w-6 h-6 rounded-full bg-blue-100 text-blue-700 text-xs font-bold flex items-center justify-center">
-                    f
-                  </span>
-                  <div>
-                    Andá a <strong>"Administrador de Relaciones de Clave Fiscal"</strong> y
-                    autorizá ese alias para el servicio{' '}
-                    <strong>"Facturación Electrónica"</strong> (wsfe):
-                    <ul className="list-disc ml-4 mt-1 space-y-0.5 text-gray-600">
-                      <li>
-                        <strong>Servicio:</strong> Facturación Electrónica (wsfe)
-                      </li>
-                      <li>
-                        <strong>Representado:</strong> CUIT {cuit || '—'}
-                      </li>
-                      <li>
-                        <strong>Computadora / Alias:</strong> el que creaste en el paso c (ej.
-                        facturacion)
-                      </li>
-                    </ul>
-                  </div>
-                </li>
-              </ol>
+              {/* 2B */}
+              <div className="border border-brand-200 bg-brand-50/40 rounded-lg p-4 space-y-2">
+                <h4 className="text-sm font-semibold text-gray-900">
+                  B. Autorizar el certificado para facturar
+                </h4>
+                <p className="text-xs text-gray-500">
+                  Servicio: <strong>Administrador de Relaciones de Clave Fiscal</strong>
+                </p>
+                <ol className="list-decimal ml-4 space-y-1.5 text-sm text-gray-700">
+                  <li>
+                    <strong>Nueva Relación</strong>.
+                  </li>
+                  <li>
+                    En <strong>Servicio</strong>, tocá <strong>Buscar</strong> → ARCA → WebServices
+                    → <strong>Facturación Electrónica</strong>.
+                  </li>
+                  <li>
+                    En <strong>Representante</strong>, tocá <strong>Buscar</strong> y elegí el
+                    alias del certificado (aparece como computador fiscal).
+                  </li>
+                  <li>
+                    <strong>Confirmar</strong>. Puede tardar unos minutos en aplicarse.
+                  </li>
+                </ol>
+              </div>
             </div>
           </div>
 
@@ -585,8 +583,9 @@ export default function AfipSettingsPage() {
           <div className="flex gap-4">
             <div className="flex flex-col items-center">
               <StepCircle n={3} done={step3Done} active={step3Active} />
+              <div className="w-px flex-1 bg-gray-200 mt-2 mb-2" />
             </div>
-            <div className="pb-2 flex-1 min-w-0">
+            <div className="pb-6 flex-1 min-w-0">
               <div className="flex items-center gap-2 mb-1">
                 <FileText className="h-4 w-4 text-gray-500" />
                 <span className="font-semibold text-gray-900 text-sm">
@@ -633,6 +632,59 @@ export default function AfipSettingsPage() {
                   Guardar certificado
                 </Button>
               </div>
+            </div>
+          </div>
+
+          {/* ── PASO 4 ── */}
+          <div className="flex gap-4">
+            <div className="flex flex-col items-center">
+              <StepCircle n={4} done={!!authResult && !authError} active={step4Active} />
+            </div>
+            <div className="pb-2 flex-1 min-w-0">
+              <div className="flex items-center gap-2 mb-1">
+                <CheckCircle className="h-4 w-4 text-gray-500" />
+                <span className="font-semibold text-gray-900 text-sm">
+                  Verificar que puede facturar
+                </span>
+              </div>
+              <p className="text-sm text-gray-500 mb-3">
+                Comprueba que el certificado esté autorizado para Facturación Electrónica (wsfe)
+                y que el punto de venta responda. Hacelo después del paso 2B y de guardar el .crt.
+              </p>
+
+              {!hasCert || !hasKey ? (
+                <p className="text-sm text-gray-400">
+                  Completá las claves y el certificado antes de verificar.
+                </p>
+              ) : (
+                <>
+                  <Button
+                    isLoading={authMut.isPending}
+                    onClick={() => authMut.mutate()}
+                  >
+                    Verificar autorización para facturar
+                  </Button>
+
+                  {(authResult || authError) && (
+                    <div
+                      className={`mt-3 rounded-lg p-3 text-sm border ${
+                        authError
+                          ? 'bg-red-50 border-red-200 text-red-800'
+                          : 'bg-green-50 border-green-200 text-green-800'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        {authError ? (
+                          <AlertCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+                        ) : (
+                          <CheckCircle className="h-4 w-4 flex-shrink-0 mt-0.5" />
+                        )}
+                        <p className="whitespace-pre-wrap">{authError ?? authResult}</p>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
           </div>
         </div>

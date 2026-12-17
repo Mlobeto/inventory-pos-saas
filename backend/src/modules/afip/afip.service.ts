@@ -230,6 +230,79 @@ function extractAfipErrorMessage(err: unknown): string {
   return 'Error desconocido al contactar AFIP';
 }
 
+/** Texto buscable del error (mensaje + data + code) para detectar códigos ARCA. */
+function afipErrorHaystack(err: unknown, message: string): string {
+  const parts = [message];
+  if (err && typeof err === 'object') {
+    const e = err as { code?: unknown; data?: unknown; statusText?: unknown };
+    if (e.code != null) parts.push(String(e.code));
+    if (e.statusText != null) parts.push(String(e.statusText));
+    if (e.data != null) {
+      try {
+        parts.push(typeof e.data === 'string' ? e.data : JSON.stringify(e.data));
+      } catch {
+        parts.push(String(e.data));
+      }
+    }
+  }
+  return parts.join(' ');
+}
+
+/**
+ * Traduce errores conocidos de ARCA / Afip SDK a mensajes accionables para el cliente.
+ * Devuelve null si no hay traducción específica.
+ */
+function translateKnownAfipError(haystack: string): string | null {
+  const h = haystack.toLowerCase();
+
+  if (
+    /coe\.notauthorized/i.test(haystack) ||
+    /not\s*authorized/i.test(haystack) ||
+    /no\s+autorizad/i.test(h) ||
+    (/computador(a)?\s+fiscal/i.test(h) && /no\s+(existe|autoriz)/i.test(h))
+  ) {
+    return (
+      "El certificado no está autorizado para Facturación Electrónica. En ARCA, entrá a " +
+      "'Administrador de Relaciones de Clave Fiscal' y creá una Nueva Relación con el servicio " +
+      "'Facturación Electrónica' para el alias del certificado. Ver Configuración > AFIP, paso 2B."
+    );
+  }
+
+  if (
+    /cert(ificate|ificado).*(invalid|expir|vencenc|mismatch|no coincide|wrong|incorrect)/i.test(haystack) ||
+    /(invalid|expir|vencenc).*(cert|key|clave)/i.test(h) ||
+    /private\s*key/i.test(h) && /(match|coincide|invalid)/i.test(h) ||
+    /does\s+not\s+match/i.test(h) ||
+    /certificado.*(no corresponde|inválido|vencenc)/i.test(h)
+  ) {
+    return (
+      'El certificado no corresponde a las claves generadas o venció. ' +
+      'Regenerá las claves y pedí un certificado nuevo en ARCA.'
+    );
+  }
+
+  const posMatch =
+    haystack.match(/punto\s+de\s+venta\s*[#:]?\s*(\d+)/i) ||
+    haystack.match(/pto\.?\s*vta\.?\s*[#:]?\s*(\d+)/i) ||
+    haystack.match(/sales?\s*point\s*[#:]?\s*(\d+)/i);
+  const posDisabled =
+    /punto\s+de\s+venta.*no\s+(existe|habilit|habilitado)/i.test(haystack) ||
+    /not\s+(enabled|available|exist).*sales?\s*point/i.test(haystack) ||
+    /sales?\s*point.*not\s+(enabled|available|exist)/i.test(haystack) ||
+    /web\s*services?.*(punto|pto|sales?\s*point)/i.test(h) ||
+    /FEParamGetPtosVenta/i.test(haystack);
+  if (posMatch || posDisabled) {
+    const n = posMatch?.[1] ?? 'N';
+    return (
+      `El punto de venta ${n} no está habilitado para Web Services. ` +
+      "Creá uno de tipo 'RECE para aplicativo y web services' en ARCA y cargá ese número en " +
+      'Configuración > AFIP.'
+    );
+  }
+
+  return null;
+}
+
 function isAfipValidationFailure(err: unknown, message: string): boolean {
   const status =
     err && typeof err === 'object' && 'status' in err
@@ -239,7 +312,7 @@ function isAfipValidationFailure(err: unknown, message: string): boolean {
   if (status === 400 || status === 422) return true;
   if (status != null && status >= 500) return false;
 
-  return /validaci[oó]n|rechaz|observaci|CondicionIVA|CbteFch|DocTipo|DocNro|1024\d|100\d{2}/i.test(
+  return /validaci[oó]n|rechaz|observaci|CondicionIVA|CbteFch|DocTipo|DocNro|1024\d|100\d{2}|coe\.notAuthorized|not\s*authorized/i.test(
     message,
   );
 }
@@ -247,8 +320,12 @@ function isAfipValidationFailure(err: unknown, message: string): boolean {
 /** Convierte un error del SDK en AppError 400 (validación) o 502 (comunicación). */
 export function mapAfipError(err: unknown): AppError {
   if (err instanceof AppError) return err;
-  const message = extractAfipErrorMessage(err);
-  if (isAfipValidationFailure(err, message)) {
+  const rawMessage = extractAfipErrorMessage(err);
+  const haystack = afipErrorHaystack(err, rawMessage);
+  const translated = translateKnownAfipError(haystack);
+  const message = translated ?? rawMessage;
+
+  if (translated || isAfipValidationFailure(err, haystack)) {
     return AppError.badRequest(message);
   }
   return AppError.badGateway(message);
@@ -264,6 +341,7 @@ export async function withAfipCall<T>(label: string, fn: () => Promise<T>): Prom
       status: err && typeof err === 'object' ? (err as { status?: number }).status : undefined,
       data: err && typeof err === 'object' ? (err as { data?: unknown }).data : undefined,
       stack: err instanceof Error ? err.stack : undefined,
+      error: err,
     });
     throw mapAfipError(err);
   }

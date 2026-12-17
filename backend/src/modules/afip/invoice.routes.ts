@@ -197,3 +197,36 @@ afipSettingsRouter.get(
     );
   }),
 );
+
+/**
+ * GET /api/afip/check-auth
+ * Comprueba que el certificado esté autorizado para Facturación Electrónica (wsfe)
+ * pidiendo el último comprobante del punto de venta (Factura C = tipo 11).
+ */
+afipSettingsRouter.get(
+  '/check-auth',
+  requirePermission('sales:read'),
+  asyncHandler(async (req, res) => {
+    const settings = await getTenantAfipSettings(req.tenantId);
+    if (!settings.cert || !settings.key) {
+      throw AppError.validation(
+        'Falta el certificado o la clave. Completá el paso 3 en Configuración > AFIP.',
+      );
+    }
+
+    const afip = buildAfipClient(settings);
+    const lastVoucher = await withAfipCall('getLastVoucher', () =>
+      afip.ElectronicBilling.getLastVoucher(settings.pointOfSale, 11),
+    );
+
+    res.json(
+      successResponse({
+        ok: true,
+        lastVoucher,
+        pointOfSale: settings.pointOfSale,
+        mode: settings.production ? 'producción' : 'homologación',
+        message: `Listo para facturar. Último comprobante: ${lastVoucher}`,
+      }),
+    );
+  }),
+);

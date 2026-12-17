@@ -62,8 +62,12 @@ function InvoiceModal({
       onSuccess(data);
     },
     onError: (err: unknown) => {
+      const data = (err as {
+        response?: { data?: { error?: { message?: string }; message?: string } };
+      })?.response?.data;
       const msg =
-        (err as { response?: { data?: { message?: string } } })?.response?.data?.message ??
+        data?.error?.message ??
+        data?.message ??
         (err as Error).message ??
         'Error al facturar';
       setError(msg);
